@@ -1,0 +1,39 @@
+cmake_minimum_required(VERSION 3.20)
+project(taglib_pybind LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# TagLib, built into the module as a static library (TagLib may be used under the MPL 1.1, which allows that; its
+# source and licence go with the wheel), with the fixes in patches/ applied until TagLib releases them.
+# TAGLIB_PYBIND_TAGLIB_ARCHIVE may point at a local copy of the same archive.
+set(TAGLIB_PYBIND_TAGLIB_ARCHIVE "https://github.com/taglib/taglib/releases/download/v2.3.2/taglib-2.3.2.tar.gz"
+    CACHE STRING "TagLib source archive (URL or path)")
+include(FetchContent)
+FetchContent_Declare(taglib
+  URL "${TAGLIB_PYBIND_TAGLIB_ARCHIVE}"
+  URL_HASH SHA256=3ca2d8afaa7f1cf7f6ed10e511ebc368bfacd6dcaa3dbfa690b89e502e8963dc
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  PATCH_COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/patches/0001-rfind-matches-across-buffers.patch")
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(BUILD_BINDINGS OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(VISIBILITY_HIDDEN ON CACHE BOOL "" FORCE)
+set(WITH_ZLIB OFF CACHE BOOL "" FORCE)  # only for compressed ID3v2 frames, which almost nothing writes
+foreach(format APE ASF DSF MATROSKA MOD SHORTEN TRUEAUDIO)
+  set(WITH_${format} OFF CACHE BOOL "" FORCE)
+endforeach()
+FetchContent_MakeAvailable(taglib)
+
+find_package(pybind11 CONFIG REQUIRED)
+pybind11_add_module(taglib_pybind src/taglib_pybind.cpp)
+target_link_libraries(taglib_pybind PRIVATE tag)
+# TagLib's target only names its headers' installed location, so point at them in the source tree
+foreach(dir taglib taglib/toolkit taglib/mpeg taglib/mpeg/id3v2 taglib/mpeg/id3v2/frames taglib/mpeg/id3v1 taglib/ogg
+            taglib/ogg/vorbis taglib/ogg/opus taglib/ogg/flac taglib/flac taglib/mp4 taglib/riff taglib/riff/wav)
+  target_include_directories(taglib_pybind PRIVATE "${taglib_SOURCE_DIR}/${dir}")
+endforeach()
+target_include_directories(taglib_pybind PRIVATE "${taglib_BINARY_DIR}" "${taglib_BINARY_DIR}/taglib")
+install(TARGETS taglib_pybind LIBRARY DESTINATION .)

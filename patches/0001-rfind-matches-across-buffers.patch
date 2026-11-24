@@ -1,0 +1,17 @@
+--- a/taglib/toolkit/tfile.cpp
++++ b/taglib/toolkit/tfile.cpp
+@@ -286,6 +286,14 @@
+     }
+ 
+     // TODO: (3) partial match
++
++    if(bufferOffset == 0)
++      break;
++
++    // Step back by a little less than a whole buffer, so that a match spanning
++    // the start of this buffer and the end of the previous one is found.
++
++    bufferOffset += pattern.size() - 1;
+   }
+ 
+   // Since we hit the end of the file, reset the status before continuing.

@@ -1,0 +1,7 @@
+build/
+*.egg-info/
+__pycache__/
+.venv/
+dist/
+wheelhouse/
+.DS_Store
