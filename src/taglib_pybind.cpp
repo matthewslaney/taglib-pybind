@@ -14,35 +14,40 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
-#include <cerrno>
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <map>
 #include <memory>
-#include <vector>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
-#include <taglib.h>
+#include <attachedpictureframe.h>
 #include <commentsframe.h>
 #include <flacfile.h>
 #include <flacproperties.h>
 #include <generalencapsulatedobjectframe.h>
 #include <id3v1genres.h>
+#include <id3v1tag.h>
 #include <id3v2framefactory.h>
 #include <id3v2header.h>
 #include <id3v2synchdata.h>
 #include <id3v2tag.h>
 #include <mp4file.h>
 #include <mp4tag.h>
-#include <id3v1tag.h>
 #include <mpegfile.h>
+#include <oggfile.h>
 #include <opusfile.h>
+#include <ownershipframe.h>
+#include <synchronizedlyricsframe.h>
+#include <taglib.h>
 #include <textidentificationframe.h>
 #include <tfilestream.h>
 #include <uniquefileidentifierframe.h>
 #include <unknownframe.h>
 #include <unsynchronizedlyricsframe.h>
 #include <urllinkframe.h>
-#include <oggfile.h>
 #include <vorbisfile.h>
 #include <wavfile.h>
 #include <xiphcomment.h>
@@ -52,36 +57,67 @@ using namespace TagLib;
 
 namespace {
 
-const char *const RETIRED_IN_V24[] = {"TSIZ", "RVAD", "EQUA", "TRDA"};  // TIME and TDAT are merged into TDRC
+constexpr std::array<const char *, 4> RETIRED_IN_V24 = {"TSIZ", "RVAD", "EQUA", "TRDA"};  // TIME and TDAT merge into TDRC
+constexpr std::array<const char *, 4> DOWNGRADE_TEXT_FRAMES = {"TDOR", "TDRC", "TIPL", "TMCL"};
+constexpr unsigned int MAX_ID3V2_FRAME_SIZE = (1u << 28) - 1;  // 28-bit synchsafe integer max
 
-// ID3v2.4 bytes for a frame: its ID, then its fields
+template <size_t N>
+bool matches_id(const ByteVector &id, const std::array<const char *, N> &ids) {
+  return std::any_of(ids.begin(), ids.end(), [&](const char *candidate) { return id == ByteVector(candidate, 4); });
+}
+
+// ID3v2.4 bytes for a frame: its ID, synchsafe size, zero flags, then its fields
 ByteVector frame_bytes(const ByteVector &frame_id, const ByteVector &fields) {
   return frame_id + ID3v2::SynchData::fromUInt(fields.size()) + ByteVector(2, '\0') + fields;
 }
+
+// True when `frame` carries a leading ID3v2 text-encoding byte that uses an ID3v2.4-only encoding (UTF-16BE or UTF-8)
+bool has_v24_only_encoding(const ID3v2::Frame *frame, const ByteVector &fields) {
+  unsigned char enc = static_cast<unsigned char>(fields[0]);
+  if(enc != 2 && enc != 3)
+    return false;
+  return dynamic_cast<const ID3v2::TextIdentificationFrame *>(frame) != nullptr ||
+         dynamic_cast<const ID3v2::CommentsFrame *>(frame) != nullptr ||
+         dynamic_cast<const ID3v2::UnsynchronizedLyricsFrame *>(frame) != nullptr ||
+         dynamic_cast<const ID3v2::SynchronizedLyricsFrame *>(frame) != nullptr ||
+         dynamic_cast<const ID3v2::UserUrlLinkFrame *>(frame) != nullptr ||
+         dynamic_cast<const ID3v2::GeneralEncapsulatedObjectFrame *>(frame) != nullptr ||
+         dynamic_cast<const ID3v2::AttachedPictureFrame *>(frame) != nullptr ||
+         dynamic_cast<const ID3v2::OwnershipFrame *>(frame) != nullptr;
+}
+
+struct OriginalFrame {
+  ByteVector fields;
+  unsigned int version;
+};
 
 // TagLib's frame factory, noting the frames it would write back differently from how they were read
 class KeepingFactory : public ID3v2::FrameFactory {
 public:
   using ID3v2::FrameFactory::createFrame;
-  mutable std::map<const ID3v2::Frame *, ByteVector> originals;  // frame -> its bytes as read
+  mutable std::map<const ID3v2::Frame *, OriginalFrame> originals;
 
   ID3v2::Frame *createFrame(const ByteVector &data, ID3v2::Frame::Header *header,
                             const ID3v2::Header *tagHeader) const override {
     ByteVector frame_id = header->frameID();
     ID3v2::Frame *frame = ID3v2::FrameFactory::createFrame(data, header, tagHeader);
+    unsigned int version = tagHeader->majorVersion();
     // frames TagLib renamed from ID3v2.2 and 2.3 IDs are converted back by TagLib itself; encoded frames are left
     // to TagLib
-    bool renamed = tagHeader->majorVersion() < 3 ||
-                   (tagHeader->majorVersion() == 3 && (frame_id == "TDRC" || frame_id == "TDOR" || frame_id == "TIPL"));
+    bool renamed = version < 3 || (version == 3 && (frame_id == "TDRC" || frame_id == "TDOR" || frame_id == "TIPL"));
     if(!frame || renamed || header->compression() || header->encryption() || header->unsynchronisation() ||
        header->dataLengthIndicator() || tagHeader->unsynchronisation())
       return frame;
     unsigned int size = header->frameSize();
-    ByteVector fields = data.mid(header->size(), size);
+    unsigned int header_size = header->size();
+    // size == 0 frames are discarded and deleted by ID3v2::Tag::parse(); never record a pointer to them
+    if(size == 0 || header_size > data.size() || size > data.size() - header_size)
+      return frame;
+    ByteVector fields = data.mid(header_size, size);
     ByteVector rendered = frame->render();
     header->setFrameSize(size);  // render() sets it to the rendered size; the tag's parser steps on by it
     if(rendered.mid(frame->headerSize()) != fields)
-      originals[frame] = frame_bytes(frame_id, fields);
+      originals[frame] = {fields, version};
     return frame;
   }
 };
@@ -158,9 +194,11 @@ public:
       file_.reset(mp4_);
       format_ = "MP4";
     } else if(ext == ".wav") {
+      format_ = "WAVE";
+      if(!RIFF::WAV::File::isSupported(stream_.get()))
+        throw Error("not a valid WAVE file: " + path);
       wav_ = new RIFF::WAV::File(stream_.get(), true, AudioProperties::Accurate, &factory_);
       file_.reset(wav_);
-      format_ = "WAVE";
     } else {
       throw Error("not an audio format taglib_pybind reads: " + path);
     }
@@ -220,7 +258,7 @@ public:
 
   py::list id3v2_frames() const {
     py::list out;
-    if(!has_id3v2())
+    if(!mpeg_ && !wav_)
       return out;
     for(auto *frame : id3()->frameList())
       out.append(describe(frame));
@@ -228,37 +266,41 @@ public:
   }
 
   // remove the frames at these positions in id3v2_frames()
-  void id3v2_remove(std::vector<int> positions) {
+  void id3v2_remove(const std::vector<int> &positions) {
     ID3v2::Tag *tag = id3(true);
     // plain pointers: a copy of TagLib's frame list would share its ownership of the frames and delete them
     std::vector<ID3v2::Frame *> frames(tag->frameList().begin(), tag->frameList().end());
-    std::vector<ID3v2::Frame *> doomed;
+    std::vector<bool> marked(frames.size(), false);
     for(int i : positions) {
-      if(i < 0 || i >= static_cast<int>(frames.size()))
+      if(i < 0 || static_cast<size_t>(i) >= frames.size())
         throw py::index_error("no frame at position " + std::to_string(i));
-      doomed.push_back(frames[i]);
+      marked[static_cast<size_t>(i)] = true;
     }
-    for(auto *frame : doomed) {
-      factory_.originals.erase(frame);
-      tag->removeFrame(frame, true);
+    for(size_t i = 0; i < frames.size(); i++) {
+      if(marked[i]) {
+        factory_.originals.erase(frames[i]);
+        tag->removeFrame(frames[i], true);
+      }
     }
   }
 
   // add a frame given as its ID and the bytes of its fields in ID3v2.4 form
   void id3v2_add(const std::string &frame_id, const py::bytes &fields) {
+    ID3v2::Tag *tag = id3(true);
     if(frame_id.size() != 4)
       throw py::value_error("a frame ID has four characters: " + frame_id);
     ByteVector data = to_tl_bytes(fields);
-    ByteVector raw = ByteVector(frame_id.c_str(), 4);
-    raw.append(ID3v2::SynchData::fromUInt(data.size()));
-    raw.append(ByteVector(2, '\0'));
-    raw.append(data);
+    if(data.isEmpty())
+      throw py::value_error("ID3v2 frame fields cannot be empty");
+    if(data.size() > MAX_ID3V2_FRAME_SIZE)
+      throw py::value_error("ID3v2 frame exceeds the 256 MiB synchsafe limit");
+    ByteVector raw = frame_bytes(ByteVector(frame_id.data(), 4), data);
     ID3v2::Header header;
     header.setMajorVersion(4);
-    ID3v2::Frame *frame = ID3v2::FrameFactory::instance()->createFrame(raw, &header);
+    std::unique_ptr<ID3v2::Frame> frame(ID3v2::FrameFactory::instance()->createFrame(raw, &header));
     if(!frame)
       throw py::value_error("TagLib couldn't make a " + frame_id + " frame from those bytes");
-    id3(true)->addFrame(frame);
+    tag->addFrame(frame.release());
   }
 
   // ---------- MP4 ----------
@@ -333,20 +375,22 @@ public:
       throw py::error_already_set();
     }
     auto version = id3v2_version == 3 ? ID3v2::v3 : ID3v2::v4;
-    if(has_id3v2())
-      keep_original_frames(id3v2_version);
     bool ok;
     {
       py::gil_scoped_release release;
       if(mpeg_) {
         int tags = MPEG::File::ID3v2;
         if(mpeg_->hasID3v1Tag()) {
+          // Duplicate to ID3v1 BEFORE keep_original_frames() turns typed frames into UnknownFrames
+          // (UnknownFrame::toString() returns empty, which would wipe ID3v1 fields).
           TagLib::Tag::duplicate(mpeg_->ID3v2Tag(true), mpeg_->ID3v1Tag(), true);
           tags |= MPEG::File::ID3v1;
         }
+        keep_original_frames(id3v2_version);
         ok = mpeg_->save(tags, TagLib::File::StripNone, version, TagLib::File::DoNotDuplicate);
       } else if(wav_) {
-        ok = wav_->save(RIFF::WAV::File::AllTags, TagLib::File::StripNone, version);
+        keep_original_frames(id3v2_version);
+        ok = wav_->save(RIFF::WAV::File::ID3v2, TagLib::File::StripNone, version);
       } else if(ogg_) {
         ogg_->setPacket(1, ogg_prefix_ + render_ogg_comments());
         ok = ogg_->Ogg::File::save();  // the Ogg layer's own save, which writes the packet as set
@@ -370,20 +414,42 @@ private:
 
   // Put back the bytes of the frames TagLib would write differently, in their places, and keep the frames ID3v2.4
   // retired when the tag is saved as ID3v2.3
-  void keep_original_frames(int version) {
+  void keep_original_frames(int target_version) {
     ID3v2::Tag *tag = id3();
     std::vector<ID3v2::Frame *> frames(tag->frameList().begin(), tag->frameList().end());
-    bool changed = false;
+    std::vector<std::unique_ptr<ID3v2::Frame>> owned;
     std::vector<ID3v2::Frame *> out;
+    out.reserve(frames.size());
+    bool changed = false;
+
     for(auto *frame : frames) {
+      ByteVector fid = frame->frameID();
       auto *unknown = dynamic_cast<ID3v2::UnknownFrame *>(frame);
-      bool retired = version == 3 && unknown &&
-                     std::any_of(std::begin(RETIRED_IN_V24), std::end(RETIRED_IN_V24),
-                                 [&](const char *id) { return frame->frameID() == ByteVector(id, 4); });
+      bool retired = target_version == 3 && unknown && matches_id(fid, RETIRED_IN_V24);
       auto kept = factory_.originals.find(frame);
-      if(kept != factory_.originals.end() || retired) {
-        out.push_back(new ID3v2::UnknownFrame(kept != factory_.originals.end() ? kept->second
-                                              : frame_bytes(frame->frameID(), unknown->data())));
+      std::unique_ptr<ID3v2::Frame> replacement;
+
+      if(kept != factory_.originals.end()) {
+        const OriginalFrame &orig = kept->second;
+        if(target_version == 3) {
+          if(fid == "TCON") {
+            // TagLib's downgradeFrames() drops UnknownFrame("TCON"); re-parsing via TextIdentificationFrame
+            // directly bypasses FrameFactory::updateGenre() while still letting TagLib downgrade text encoding.
+            replacement = std::make_unique<ID3v2::TextIdentificationFrame>(frame_bytes(fid, orig.fields));
+          } else if(!matches_id(fid, DOWNGRADE_TEXT_FRAMES) &&
+                    !(orig.version == 4 && has_v24_only_encoding(frame, orig.fields))) {
+            replacement = std::make_unique<ID3v2::UnknownFrame>(frame_bytes(fid, orig.fields));
+          }
+        } else {
+          replacement = std::make_unique<ID3v2::UnknownFrame>(frame_bytes(fid, orig.fields));
+        }
+      } else if(retired) {
+        replacement = std::make_unique<ID3v2::UnknownFrame>(frame_bytes(fid, unknown->data()));
+      }
+
+      if(replacement) {
+        out.push_back(replacement.get());
+        owned.push_back(std::move(replacement));
         changed = true;
       } else {
         out.push_back(frame);
@@ -393,6 +459,8 @@ private:
       return;
     for(auto *frame : frames)
       tag->removeFrame(frame, false);
+    for(auto &r : owned)
+      r.release();
     for(size_t i = 0; i < frames.size(); i++) {
       tag->addFrame(out[i]);
       if(out[i] != frames[i])
@@ -463,12 +531,17 @@ private:
       throw Error(format_ + " files have no " + what + " tags");
   }
 
-  static py::dict describe(ID3v2::Frame *frame) {
+  py::dict describe(ID3v2::Frame *frame) const {
     py::dict d;
     std::string id(frame->frameID().data(), frame->frameID().size());
     d["id"] = id;
-    ByteVector rendered = frame->render();
-    d["data"] = to_py(rendered.mid(frame->headerSize()));
+    auto kept = factory_.originals.find(frame);
+    if(kept != factory_.originals.end()) {
+      d["data"] = to_py(kept->second.fields);
+    } else {
+      ByteVector rendered = frame->render();
+      d["data"] = to_py(rendered.mid(frame->headerSize()));
+    }
     if(auto *f = dynamic_cast<ID3v2::UserTextIdentificationFrame *>(frame)) {
       d["description"] = to_py(f->description());
       StringList fields = f->fieldList();
@@ -478,11 +551,11 @@ private:
     } else if(auto *f = dynamic_cast<ID3v2::TextIdentificationFrame *>(frame)) {
       d["text"] = to_py(f->fieldList());
     } else if(auto *f = dynamic_cast<ID3v2::CommentsFrame *>(frame)) {
-      d["language"] = py::bytes(f->language().data(), f->language().size());
+      d["language"] = to_py(f->language());
       d["description"] = to_py(f->description());
       d["text"] = to_py(f->text());
     } else if(auto *f = dynamic_cast<ID3v2::UnsynchronizedLyricsFrame *>(frame)) {
-      d["language"] = py::bytes(f->language().data(), f->language().size());
+      d["language"] = to_py(f->language());
       d["description"] = to_py(f->description());
       d["text"] = to_py(f->text());
     } else if(auto *f = dynamic_cast<ID3v2::GeneralEncapsulatedObjectFrame *>(frame)) {
