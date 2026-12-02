@@ -16,11 +16,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
+#include <climits>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <attachedpictureframe.h>
@@ -34,6 +38,7 @@
 #include <id3v2header.h>
 #include <id3v2synchdata.h>
 #include <id3v2tag.h>
+#include <mp4coverart.h>
 #include <mp4file.h>
 #include <mp4tag.h>
 #include <mpegfile.h>
@@ -59,11 +64,19 @@ namespace {
 
 constexpr std::array<const char *, 4> RETIRED_IN_V24 = {"TSIZ", "RVAD", "EQUA", "TRDA"};  // TIME and TDAT merge into TDRC
 constexpr std::array<const char *, 4> DOWNGRADE_TEXT_FRAMES = {"TDOR", "TDRC", "TIPL", "TMCL"};
+constexpr std::array<const char *, 3> MP4_BYTE_ATOMS = {"stik", "rtng", "akID"};
+constexpr std::array<const char *, 6> MP4_UINT_ATOMS = {"tvsn", "tves", "sfID", "atID", "geID", "cmID"};
+constexpr std::array<const char *, 2> MP4_LONGLONG_ATOMS = {"cnID", "plID"};
 constexpr unsigned int MAX_ID3V2_FRAME_SIZE = (1u << 28) - 1;  // 28-bit synchsafe integer max
 
 template <size_t N>
 bool matches_id(const ByteVector &id, const std::array<const char *, N> &ids) {
   return std::any_of(ids.begin(), ids.end(), [&](const char *candidate) { return id == ByteVector(candidate, 4); });
+}
+
+template <size_t N>
+bool matches_atom(const std::string &name, const std::array<const char *, N> &atoms) {
+  return std::any_of(atoms.begin(), atoms.end(), [&](const char *candidate) { return name == candidate; });
 }
 
 // ID3v2.4 bytes for a frame: its ID, synchsafe size, zero flags, then its fields
@@ -89,6 +102,12 @@ bool has_v24_only_encoding(const ID3v2::Frame *frame, const ByteVector &fields) 
 struct OriginalFrame {
   ByteVector fields;
   unsigned int version;
+};
+
+struct OggComment {
+  ByteVector key;
+  ByteVector value;
+  bool has_equals = true;
 };
 
 // TagLib's frame factory, noting the frames it would write back differently from how they were read
@@ -314,7 +333,7 @@ public:
   }
   void mp4_set(const std::string &name, const py::object &value) {
     need(mp4_, "MP4");
-    mp4_->tag()->setItem(to_tl(name), mp4_item(value));
+    mp4_->tag()->setItem(to_tl(name), mp4_item(name, value));
   }
   void mp4_remove(const std::string &name) {
     need(mp4_, "MP4");
@@ -327,8 +346,8 @@ public:
   py::list xiph_fields() const {
     py::list out;
     if(ogg_) {
-      for(const auto &[key, value] : ogg_comments_)
-        out.append(py::make_tuple(py::str(key.data(), key.size()), decode(value)));
+      for(const auto &c : ogg_comments_)
+        out.append(py::make_tuple(decode(c.key), decode(c.value)));
     } else if(xiph_) {
       for(const auto &[key, values] : xiph_->fieldListMap())
         for(const auto &v : values)
@@ -336,31 +355,34 @@ public:
     }
     return out;
   }
+
   // Replace every field named `name` (ignoring case) with `values`, added at the end as other tag editors do
   void xiph_set(const std::string &name, const std::vector<std::string> &values) {
     xiph_remove(name);
     for(const auto &v : values) {
       if(ogg_)
-        ogg_comments_.emplace_back(ByteVector(name.data(), static_cast<unsigned int>(name.size())),
-                                   ByteVector(v.data(), static_cast<unsigned int>(v.size())));
+        ogg_comments_.push_back({ByteVector(name.data(), static_cast<unsigned int>(name.size())),
+                                 ByteVector(v.data(), static_cast<unsigned int>(v.size())), true});
       else
         xiph_->addField(to_tl(name), to_tl(v), false);
     }
   }
+
   void xiph_remove(const std::string &name) {
     if(!ogg_ && !xiph_)
       throw Error(format_ + " files have no Vorbis comments");
     if(!valid_name(name))
-      throw py::value_error("a Vorbis comment name is 1 or more printable ASCII characters without '=': " + name);
+      throw py::value_error("a Vorbis comment name is 1 or more ASCII 0x20..0x7D characters without '=': " + name);
     if(!ogg_) {
       xiph_->removeFields(to_tl(name));
       return;
     }
     ByteVector upper = upper_ascii(ByteVector(name.data(), static_cast<unsigned int>(name.size())));
-    std::vector<std::pair<ByteVector, ByteVector>> kept;
+    std::vector<OggComment> kept;
+    kept.reserve(ogg_comments_.size());
     for(auto &c : ogg_comments_)
-      if(upper_ascii(c.first) != upper)
-        kept.push_back(c);
+      if(!c.has_equals || upper_ascii(c.key) != upper)
+        kept.push_back(std::move(c));
     ogg_comments_.swap(kept);
   }
 
@@ -479,11 +501,15 @@ private:
   }
   static ByteVector upper_ascii(ByteVector v) {
     for(auto &c : v)
-      c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     return v;
   }
+
   static py::str decode(const ByteVector &v) {
-    return py::reinterpret_steal<py::str>(PyUnicode_DecodeUTF8(v.data(), v.size(), "replace"));
+    PyObject *s = PyUnicode_DecodeUTF8(v.data(), static_cast<Py_ssize_t>(v.size()), "replace");
+    if(!s)
+      throw py::error_already_set();
+    return py::reinterpret_steal<py::str>(s);
   }
 
   // the comment packet: vendor string, then each "NAME=value" with its length; anything after (Vorbis's framing
@@ -494,7 +520,7 @@ private:
       throw Error("no comment packet where Ogg puts it: " + path_);
     unsigned int at = ogg_prefix_.size();
     auto take = [&](unsigned int n) {
-      if(at + n > packet.size())
+      if(n > packet.size() - at)
         throw Error("the comment packet is cut short: " + path_);
       ByteVector out = packet.mid(at, n);
       at += n;
@@ -502,23 +528,29 @@ private:
     };
     ogg_vendor_ = take(take(4).toUInt(false));
     unsigned int count = take(4).toUInt(false);
+    if(count > (packet.size() - at) / 4)
+      throw Error("the comment packet is cut short: " + path_);
+    ogg_comments_.reserve(count);
     for(unsigned int i = 0; i < count; i++) {
       ByteVector entry = take(take(4).toUInt(false));
       int eq = entry.find('=');
       if(eq < 0)
-        ogg_comments_.emplace_back(entry, ByteVector());  // not a comment: kept, without a value
+        ogg_comments_.push_back({entry, ByteVector(), false});  // not a comment: kept verbatim without '='
       else
-        ogg_comments_.emplace_back(entry.mid(0, eq), entry.mid(eq + 1));
+        ogg_comments_.push_back({entry.mid(0, eq), entry.mid(eq + 1), true});
     }
     ogg_rest_ = packet.mid(at);
   }
+
   ByteVector render_ogg_comments() const {
     ByteVector v = ByteVector::fromUInt(ogg_vendor_.size(), false) + ogg_vendor_;
     v.append(ByteVector::fromUInt(static_cast<unsigned int>(ogg_comments_.size()), false));
-    for(const auto &[key, value] : ogg_comments_) {
-      ByteVector entry = key;
-      entry.append('=');
-      entry.append(value);
+    for(const auto &c : ogg_comments_) {
+      ByteVector entry = c.key;
+      if(c.has_equals) {
+        entry.append('=');
+        entry.append(c.value);
+      }
       v.append(ByteVector::fromUInt(entry.size(), false));
       v.append(entry);
     }
@@ -608,30 +640,86 @@ private:
     }
   }
 
-  // a Python value as an MP4 item: [str] text, [bytes] binary data, int, (int, int) or bool
-  static MP4::Item mp4_item(const py::object &value) {
+  static long long checked_int(const py::handle &obj) {
+    if(py::isinstance<py::bool_>(obj) || !py::isinstance<py::int_>(obj))
+      throw py::type_error("expected int");
+    int overflow = 0;
+    long long v = PyLong_AsLongLongAndOverflow(obj.ptr(), &overflow);
+    if(overflow != 0 || (v == -1 && PyErr_Occurred())) {
+      PyErr_Clear();
+      throw py::value_error("integer out of range for MP4 item");
+    }
+    return v;
+  }
+
+  // a Python value as an MP4 item: [str] text, [bytes] binary data, [(fmt, bytes)] cover art, int, (int, int) or bool
+  static MP4::Item mp4_item(const std::string &name, const py::object &value) {
     if(py::isinstance<py::bool_>(value))
       return MP4::Item(value.cast<bool>());
-    if(py::isinstance<py::int_>(value))
-      return MP4::Item(value.cast<int>());
+    if(py::isinstance<py::int_>(value)) {
+      long long v = checked_int(value);
+      if(matches_atom(name, MP4_BYTE_ATOMS)) {
+        if(v < 0 || v > UCHAR_MAX)
+          throw py::value_error("MP4 byte item " + name + " must be in 0..255");
+        return MP4::Item(static_cast<unsigned char>(v));
+      }
+      if(matches_atom(name, MP4_UINT_ATOMS)) {
+        if(v < 0 || v > static_cast<long long>(UINT_MAX))
+          throw py::value_error("MP4 unsigned int item " + name + " out of range");
+        return MP4::Item(static_cast<unsigned int>(v));
+      }
+      if(matches_atom(name, MP4_LONGLONG_ATOMS))
+        return MP4::Item(v);
+      if(v < INT_MIN || v > INT_MAX)
+        throw py::value_error("MP4 int item " + name + " out of range");
+      return MP4::Item(static_cast<int>(v));
+    }
     if(py::isinstance<py::tuple>(value)) {
-      auto pair = value.cast<std::pair<int, int>>();
-      return MP4::Item(pair.first, pair.second);
+      py::tuple t = value;
+      if(t.size() != 2)
+        throw py::type_error("an MP4 int-pair item must be a 2-tuple of ints");
+      long long a = checked_int(t[0]);
+      long long b = checked_int(t[1]);
+      if(a < INT_MIN || a > INT_MAX || b < INT_MIN || b > INT_MAX)
+        throw py::value_error("MP4 int-pair values out of range");
+      return MP4::Item(static_cast<int>(a), static_cast<int>(b));
     }
     if(py::isinstance<py::list>(value)) {
       py::list l = value;
+      if(name == "covr") {
+        MP4::CoverArtList covers;
+        for(auto entry : l) {
+          if(!py::isinstance<py::tuple>(entry))
+            throw py::type_error("covr entries must be (format, bytes) tuples");
+          py::tuple t = py::reinterpret_borrow<py::tuple>(entry);
+          if(t.size() != 2 || !py::isinstance<py::bytes>(t[1]))
+            throw py::type_error("covr entries must be (format, bytes) tuples");
+          long long fmt = checked_int(t[0]);
+          if(fmt < 0 || fmt > 255)
+            throw py::value_error("invalid cover art format");
+          covers.append(MP4::CoverArt(static_cast<MP4::CoverArt::Format>(fmt),
+                                      to_tl_bytes(py::reinterpret_borrow<py::bytes>(t[1]))));
+        }
+        return MP4::Item(covers);
+      }
       if(!l.empty() && py::isinstance<py::bytes>(l[0])) {
         ByteVectorList out;
-        for(auto v : l)
-          out.append(to_tl_bytes(v.cast<py::bytes>()));
+        for(auto v : l) {
+          if(!py::isinstance<py::bytes>(v))
+            throw py::type_error("MP4 binary list items must all be bytes");
+          out.append(to_tl_bytes(py::reinterpret_borrow<py::bytes>(v)));
+        }
         return MP4::Item(out);
       }
       StringList out;
-      for(auto v : l)
+      for(auto v : l) {
+        if(!py::isinstance<py::str>(v))
+          throw py::type_error("MP4 text list items must all be str");
         out.append(to_tl(v.cast<std::string>()));
+      }
       return MP4::Item(out);
     }
-    throw py::type_error("an MP4 item is a list of str or bytes, an int, a pair of ints or a bool");
+    throw py::type_error("an MP4 item is a list of str, bytes, or (format, bytes), an int, a pair of ints, or a bool");
   }
 
   std::string path_, ext_;
@@ -646,7 +734,7 @@ private:
   Ogg::XiphComment *xiph_ = nullptr;
   Ogg::File *ogg_ = nullptr;
   ByteVector ogg_prefix_, ogg_vendor_, ogg_rest_;
-  std::vector<std::pair<ByteVector, ByteVector>> ogg_comments_;
+  std::vector<OggComment> ogg_comments_;
 };
 
 }  // namespace
