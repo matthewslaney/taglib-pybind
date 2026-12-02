@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # TagLib, built into the module as a static library (TagLib may be used under the MPL 1.1, which allows that; its
-# source and licence go with the wheel), with the fixes in patches/ applied until TagLib releases them.
+# licence and source notice go with the wheel), with the fixes in patches/ applied until TagLib releases them.
 # TAGLIB_PYBIND_TAGLIB_ARCHIVE may point at a local copy of the same archive.
 set(TAGLIB_PYBIND_TAGLIB_ARCHIVE "https://github.com/taglib/taglib/releases/download/v2.3.2/taglib-2.3.2.tar.gz"
     CACHE STRING "TagLib source archive (URL or path)")
@@ -30,10 +30,15 @@ FetchContent_MakeAvailable(taglib)
 find_package(pybind11 CONFIG REQUIRED)
 pybind11_add_module(taglib_pybind src/taglib_pybind.cpp)
 target_link_libraries(taglib_pybind PRIVATE tag)
+if(MSVC)
+  target_compile_options(taglib_pybind PRIVATE /W4)
+else()
+  target_compile_options(taglib_pybind PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 # TagLib's target only names its headers' installed location, so point at them in the source tree
 foreach(dir taglib taglib/toolkit taglib/mpeg taglib/mpeg/id3v2 taglib/mpeg/id3v2/frames taglib/mpeg/id3v1 taglib/ogg
-            taglib/ogg/vorbis taglib/ogg/opus taglib/ogg/flac taglib/flac taglib/mp4 taglib/riff taglib/riff/wav)
+            taglib/ogg/vorbis taglib/ogg/opus taglib/flac taglib/mp4 taglib/riff taglib/riff/wav)
   target_include_directories(taglib_pybind PRIVATE "${taglib_SOURCE_DIR}/${dir}")
 endforeach()
 target_include_directories(taglib_pybind PRIVATE "${taglib_BINARY_DIR}" "${taglib_BINARY_DIR}/taglib")
-install(TARGETS taglib_pybind LIBRARY DESTINATION .)
+install(TARGETS taglib_pybind LIBRARY DESTINATION . COMPONENT taglib_pybind)
