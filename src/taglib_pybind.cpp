@@ -156,6 +156,27 @@ py::list to_py(const StringList &l) {
   return out;
 }
 
+std::string fspath_to_utf8(const py::object &path_obj) {
+  py::object fs = py::module_::import("os").attr("fspath")(path_obj);
+  if(!py::isinstance<py::str>(fs))
+    throw py::type_error("path must be a str or os.PathLike[str]");
+  return fs.cast<std::string>();
+}
+
+std::string extract_extension(const std::string &path, const std::string &ext_override) {
+  std::string ext = ext_override;
+  if(ext.empty()) {
+    size_t slash = path.find_last_of("/\\");
+    size_t name_start = slash == std::string::npos ? 0 : slash + 1;
+    size_t dot = path.find_last_of('.');
+    if(dot != std::string::npos && dot > name_start)
+      ext = path.substr(dot);
+  }
+  for(auto &c : ext)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return ext;
+}
+
 struct Error : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
@@ -163,21 +184,22 @@ struct Error : std::runtime_error {
 class AudioFile {
 public:
   // `ext` (".mp3", ...) names the format when the file's own extension doesn't, as for a file still being written
-  AudioFile(const std::string &path, const std::string &ext_override) : path_(path) {
-    // Python's own open() first, so a missing or unreadable file raises FileNotFoundError, PermissionError, ...
-    py::module_::import("io").attr("open")(path, "rb").attr("close")();
-    // the extension decides the parser, as it does for the app's file lists
-    ext_ = !ext_override.empty() ? ext_override
-           : path.substr(path.find_last_of('.') == std::string::npos ? path.size() : path.find_last_of('.'));
-    for(auto &c : ext_)
-      c = static_cast<char>(tolower(c));
+  AudioFile(const py::object &path_obj, const std::string &ext_override) : path_(fspath_to_utf8(path_obj)) {
+#ifdef _WIN32
+    wide_path_ = py::str(path_).cast<std::wstring>();
+#endif
+    // Python's own open() first, so a missing, directory, or unreadable path raises FileNotFoundError,
+    // IsADirectoryError, PermissionError, ...
+    py::module_::import("io").attr("open")(path_, "rb").attr("close")();
+    ext_ = extract_extension(path_, ext_override);
     open();
   }
 
-  // (re)read the file: after saving too, since TagLib's writes reach the disk only when the file is closed
-  void open() {
-    const std::string &path = path_, &ext = ext_;
+  void close() {
     ogg_comments_.clear();
+    ogg_prefix_.clear();
+    ogg_vendor_.clear();
+    ogg_rest_.clear();
     factory_.originals.clear();
     mpeg_ = nullptr;
     flac_ = nullptr;
@@ -187,71 +209,41 @@ public:
     ogg_ = nullptr;
     file_.reset();
     stream_.reset();
-    stream_ = std::make_unique<FileStream>(path.c_str());
-    if(!stream_->isOpen())
-      throw Error("TagLib couldn't open " + path);
-    if(ext == ".mp3" || ext == ".aac") {
-      mpeg_ = new MPEG::File(stream_.get(), true, AudioProperties::Accurate, &factory_);
-      file_.reset(mpeg_);
-      format_ = ext == ".mp3" ? "MP3" : "AAC";
-    } else if(ext == ".flac") {
-      flac_ = new FLAC::File(stream_.get(), true, AudioProperties::Accurate);
-      file_.reset(flac_);
-      format_ = "FLAC";
-    } else if(ext == ".ogg") {
-      ogg_ = new Ogg::Vorbis::File(stream_.get(), true, AudioProperties::Accurate);
-      file_.reset(ogg_);
-      ogg_prefix_ = ByteVector("\x03vorbis", 7);
-      format_ = "OggVorbis";
-    } else if(ext == ".opus") {
-      ogg_ = new Ogg::Opus::File(stream_.get(), true, AudioProperties::Accurate);
-      file_.reset(ogg_);
-      ogg_prefix_ = ByteVector("OpusTags", 8);
-      format_ = "OggOpus";
-    } else if(ext == ".m4a" || ext == ".mp4") {
-      mp4_ = new MP4::File(stream_.get(), true, AudioProperties::Accurate);
-      file_.reset(mp4_);
-      format_ = "MP4";
-    } else if(ext == ".wav") {
-      format_ = "WAVE";
-      if(!RIFF::WAV::File::isSupported(stream_.get()))
-        throw Error("not a valid WAVE file: " + path);
-      wav_ = new RIFF::WAV::File(stream_.get(), true, AudioProperties::Accurate, &factory_);
-      file_.reset(wav_);
-    } else {
-      throw Error("not an audio format taglib_pybind reads: " + path);
-    }
-    if(!file_->isValid())
-      throw Error("not a valid " + format_ + " file: " + path);
-    if(mpeg_ && mpeg_->firstFrameOffset() < 0)  // TagLib takes any file as MPEG; one without a frame isn't audio
-      throw Error("no " + format_ + " audio in " + path);
-    if(flac_)
-      xiph_ = flac_->xiphComment(true);
-    if(ogg_)
-      read_ogg_comments();
   }
 
+  bool closed() const { return !file_; }
+
   std::string format() const { return format_; }
-  bool read_only() const { return file_->readOnly(); }
+
+  bool read_only() const {
+    ensure_open();
+    return file_->readOnly();
+  }
 
   double length() const {
+    ensure_open();
     auto *p = file_->audioProperties();
     return p ? p->lengthInMilliseconds() / 1000.0 : 0.0;
   }
   int bitrate() const {
+    ensure_open();
     auto *p = file_->audioProperties();
     return p ? p->bitrate() : 0;
   }
   int sample_rate() const {
+    ensure_open();
     auto *p = file_->audioProperties();
     return p ? p->sampleRate() : 0;
   }
   int channels() const {
+    ensure_open();
     auto *p = file_->audioProperties();
     return p ? p->channels() : 0;
   }
+
   // the MD5 of the decoded audio a FLAC file's STREAMINFO carries; None if the encoder left it blank
   py::object flac_md5() const {
+    ensure_open();
     if(!flac_ || !flac_->audioProperties())
       return py::none();
     ByteVector sig = flac_->audioProperties()->signature();
@@ -262,12 +254,14 @@ public:
 
   // ---------- ID3v2 (MP3, AAC, WAV) ----------
   bool has_id3v2() const {
+    ensure_open();
     if(mpeg_)
       return mpeg_->hasID3v2Tag();
     if(wav_)
       return wav_->hasID3v2Tag();
     return false;
   }
+
   // the version the tag was read as (2, 3 or 4), or None without one
   py::object id3v2_version() const {
     if(!has_id3v2())
@@ -276,6 +270,7 @@ public:
   }
 
   py::list id3v2_frames() const {
+    ensure_open();
     py::list out;
     if(!mpeg_ && !wav_)
       return out;
@@ -286,6 +281,7 @@ public:
 
   // remove the frames at these positions in id3v2_frames()
   void id3v2_remove(const std::vector<int> &positions) {
+    ensure_open();
     ID3v2::Tag *tag = id3(true);
     // plain pointers: a copy of TagLib's frame list would share its ownership of the frames and delete them
     std::vector<ID3v2::Frame *> frames(tag->frameList().begin(), tag->frameList().end());
@@ -305,6 +301,7 @@ public:
 
   // add a frame given as its ID and the bytes of its fields in ID3v2.4 form
   void id3v2_add(const std::string &frame_id, const py::bytes &fields) {
+    ensure_open();
     ID3v2::Tag *tag = id3(true);
     if(frame_id.size() != 4)
       throw py::value_error("a frame ID has four characters: " + frame_id);
@@ -324,6 +321,7 @@ public:
 
   // ---------- MP4 ----------
   py::dict mp4_items() const {
+    ensure_open();
     py::dict out;
     if(!mp4_)
       return out;
@@ -332,10 +330,12 @@ public:
     return out;
   }
   void mp4_set(const std::string &name, const py::object &value) {
+    ensure_open();
     need(mp4_, "MP4");
     mp4_->tag()->setItem(to_tl(name), mp4_item(name, value));
   }
   void mp4_remove(const std::string &name) {
+    ensure_open();
     need(mp4_, "MP4");
     mp4_->tag()->removeItem(to_tl(name));
   }
@@ -344,6 +344,7 @@ public:
   // [(name, value)] in the file's order. A FLAC file's names come back upper-cased (TagLib keeps them so); an Ogg
   // file's as they are written.
   py::list xiph_fields() const {
+    ensure_open();
     py::list out;
     if(ogg_) {
       for(const auto &c : ogg_comments_)
@@ -369,6 +370,7 @@ public:
   }
 
   void xiph_remove(const std::string &name) {
+    ensure_open();
     if(!ogg_ && !xiph_)
       throw Error(format_ + " files have no Vorbis comments");
     if(!valid_name(name))
@@ -389,11 +391,12 @@ public:
   // Save the tags. An ID3v2 tag is saved as `id3v2_version` (3 or 4); other tags in the file are left as they are,
   // except an MP3's ID3v1 tag, which is updated from the ID3v2 tag, as other tag editors do.
   void save(int id3v2_version) {
+    ensure_open();
     if(id3v2_version != 3 && id3v2_version != 4)
       throw py::value_error("ID3v2 version 3 or 4");
     if(read_only()) {
       errno = EACCES;
-      PyErr_SetFromErrnoWithFilename(PyExc_OSError, path_.c_str());
+      PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, py::str(path_).ptr());
       throw py::error_already_set();
     }
     auto version = id3v2_version == 3 ? ID3v2::v3 : ID3v2::v4;
@@ -426,6 +429,67 @@ public:
   }
 
 private:
+  // (re)read the file: after saving too, so stdio buffers flush and in-memory state matches disk
+  void open() {
+    close();
+    try {
+#ifdef _WIN32
+      stream_ = std::make_unique<FileStream>(FileName(wide_path_.c_str()));
+#else
+      stream_ = std::make_unique<FileStream>(path_.c_str());
+#endif
+      if(!stream_->isOpen())
+        throw Error("TagLib couldn't open " + path_);
+      if(ext_ == ".mp3" || ext_ == ".aac") {
+        mpeg_ = new MPEG::File(stream_.get(), true, AudioProperties::Accurate, &factory_);
+        file_.reset(mpeg_);
+        format_ = ext_ == ".mp3" ? "MP3" : "AAC";
+      } else if(ext_ == ".flac") {
+        flac_ = new FLAC::File(stream_.get(), true, AudioProperties::Accurate);
+        file_.reset(flac_);
+        format_ = "FLAC";
+      } else if(ext_ == ".ogg") {
+        ogg_ = new Ogg::Vorbis::File(stream_.get(), true, AudioProperties::Accurate);
+        file_.reset(ogg_);
+        ogg_prefix_ = ByteVector("\x03vorbis", 7);
+        format_ = "OggVorbis";
+      } else if(ext_ == ".opus") {
+        ogg_ = new Ogg::Opus::File(stream_.get(), true, AudioProperties::Accurate);
+        file_.reset(ogg_);
+        ogg_prefix_ = ByteVector("OpusTags", 8);
+        format_ = "OggOpus";
+      } else if(ext_ == ".m4a" || ext_ == ".mp4") {
+        mp4_ = new MP4::File(stream_.get(), true, AudioProperties::Accurate);
+        file_.reset(mp4_);
+        format_ = "MP4";
+      } else if(ext_ == ".wav") {
+        format_ = "WAVE";
+        if(!RIFF::WAV::File::isSupported(stream_.get()))
+          throw Error("not a valid WAVE file: " + path_);
+        wav_ = new RIFF::WAV::File(stream_.get(), true, AudioProperties::Accurate, &factory_);
+        file_.reset(wav_);
+      } else {
+        throw Error("not an audio format taglib_pybind reads: " + path_);
+      }
+      if(!file_->isValid())
+        throw Error("not a valid " + format_ + " file: " + path_);
+      if(mpeg_ && mpeg_->firstFrameOffset() < 0)  // TagLib takes any file as MPEG; one without a frame isn't audio
+        throw Error("no " + format_ + " audio in " + path_);
+      if(flac_)
+        xiph_ = flac_->xiphComment(true);
+      if(ogg_)
+        read_ogg_comments();
+    } catch(...) {
+      close();
+      throw;
+    }
+  }
+
+  void ensure_open() const {
+    if(!file_)
+      throw py::value_error("I/O operation on closed file");
+  }
+
   ID3v2::Tag *id3(bool create = false) const {
     if(mpeg_)
       return mpeg_->ID3v2Tag(create);
@@ -499,6 +563,7 @@ private:
         return false;
     return true;
   }
+
   static ByteVector upper_ascii(ByteVector v) {
     for(auto &c : v)
       c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -558,7 +623,8 @@ private:
     return v;
   }
 
-  template <typename T> void need(T *p, const std::string &what) const {
+  template <typename T>
+  void need(T *p, const std::string &what) const {
     if(!p)
       throw Error(format_ + " files have no " + what + " tags");
   }
@@ -723,6 +789,9 @@ private:
   }
 
   std::string path_, ext_;
+#ifdef _WIN32
+  std::wstring wide_path_;
+#endif
   KeepingFactory factory_;  // before file_, which uses it, so it outlives it
   std::string format_;
   std::unique_ptr<FileStream> stream_;
@@ -748,7 +817,14 @@ PYBIND11_MODULE(taglib_pybind, m) {
       "id3v1_genre", [](int index) { return to_py(ID3v1::genre(index)); }, py::arg("index"),
       "The name of ID3v1 genre number `index` (old tags refer to genres by number), or \"\" for none");
   py::class_<AudioFile>(m, "File")
-      .def(py::init<const std::string &, const std::string &>(), py::arg("path"), py::arg("ext") = "")
+      .def(py::init<const py::object &, const std::string &>(), py::arg("path"), py::arg("ext") = "")
+      .def("close", &AudioFile::close)
+      .def_property_readonly("closed", &AudioFile::closed)
+      .def("__enter__", [](py::object self) {
+        self.cast<AudioFile &>().read_only();  // verify still open
+        return self;
+      })
+      .def("__exit__", [](AudioFile &self, py::object, py::object, py::object) { self.close(); })
       .def_property_readonly("format", &AudioFile::format)
       .def_property_readonly("read_only", &AudioFile::read_only)
       .def_property_readonly("length", &AudioFile::length)

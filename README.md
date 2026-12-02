@@ -8,12 +8,12 @@ Pre-release: this is the first, low-level part of a complete binding to TagLib; 
 
 ```python
 import taglib_pybind
-f = taglib_pybind.File("song.mp3")
-f.id3v2_version                      # 3 or 4, None without a tag
-f.id3v2_frames()                     # [{"id": "TIT2", "text": ["Song"], "data": b"..."}, ...] in the file's order
-f.id3v2_remove([0])                  # by position in that list
-f.id3v2_add("TXXX", b"\x03ENERGY\x008")   # a frame's ID3v2.4 field bytes; TagLib parses them
-f.save(id3v2_version=3)              # TagLib converts frames and text encodings for ID3v2.3
+with taglib_pybind.File("song.mp3") as f:
+    f.id3v2_version                      # 3 or 4, None without a tag
+    f.id3v2_frames()                     # [{"id": "TIT2", "text": ["Song"], "data": b"..."}, ...] in the file's order
+    f.id3v2_remove([0])                  # by position in that list
+    f.id3v2_add("TXXX", b"\x03ENERGY\x008")   # a frame's ID3v2.4 field bytes; TagLib parses them
+    f.save(id3v2_version=3)              # TagLib converts frames and text encodings for ID3v2.3
 ```
 
 `taglib_pybind.Error` (a `ValueError`) is raised for a file TagLib can't read or save; a missing or unreadable file raises
