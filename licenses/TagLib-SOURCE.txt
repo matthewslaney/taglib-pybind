@@ -13,5 +13,5 @@ Changes made to that source before it was compiled, each as a patch for `git app
 
 The patches are included with every wheel and source distribution of taglib-pybind (in a wheel, under
 taglib_pybind-<version>.dist-info/licenses/patches/), so the archive above plus those patches is the exact TagLib
-source this module was built from. The build (CMakeLists.txt in the source distribution) downloads the archive,
-checks its SHA-256 and applies the patches.
+source this module was built from. The source distribution also holds the archive itself
+(third_party/taglib-2.3.2.tar.gz); its build (CMakeLists.txt) checks the archive's SHA-256 and applies the patches.

@@ -1,0 +1,106 @@
+# Build the sdist and the wheels for PyPI and test them; publish them to PyPI when a GitHub release is published.
+# The wheels' platforms and test command are in pyproject.toml ([tool.cibuildwheel]); docs/releasing.md has the steps.
+name: wheels
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    paths: [pyproject.toml, CMakeLists.txt, patches/**, .github/workflows/wheels.yml]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
+
+env:
+  TAGLIB_ARCHIVE_URL: https://github.com/taglib/taglib/releases/download/v2.3.2/taglib-2.3.2.tar.gz
+  TAGLIB_ARCHIVE_SHA256: 3ca2d8afaa7f1cf7f6ed10e511ebc368bfacd6dcaa3dbfa690b89e502e8963dc
+
+jobs:
+  sdist:
+    name: sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Put TagLib's source archive in the sdist
+        run: |
+          mkdir -p third_party
+          curl -fsSL -o third_party/taglib-2.3.2.tar.gz "$TAGLIB_ARCHIVE_URL"
+          echo "$TAGLIB_ARCHIVE_SHA256  third_party/taglib-2.3.2.tar.gz" | sha256sum -c -
+
+      - name: Build the sdist
+        run: python -m pip install build && python -m build --sdist
+
+      - name: Check what the sdist holds
+        run: |
+          tar -tzf dist/*.tar.gz > contents.txt
+          for f in third_party/taglib-2.3.2.tar.gz patches/0001-rfind-matches-across-buffers.patch \
+                   licenses/TagLib-COPYING.MPL licenses/TagLib-SOURCE.txt LICENSE tests/test_binding.py; do
+            grep -q "/$f\$" contents.txt || { echo "missing from the sdist: $f"; exit 1; }
+          done
+
+      - name: Build and install from the sdist, with its own copy of TagLib
+        run: |
+          set -o pipefail
+          python -m pip install -v dist/*.tar.gz 2>&1 | tee build.log
+          grep "TagLib source: .*/third_party/taglib-2.3.2.tar.gz" build.log
+
+      - name: Test the installed copy
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install mutagen
+          python -m unittest -v
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+
+  wheels:
+    name: wheels, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86-64 and ARM64 each: Linux (manylinux and musllinux wheels), macOS, Windows
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-latest, windows-latest, windows-11-arm]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pypa/cibuildwheel@v4.3.5
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  publish:
+    name: publish to PyPI
+    needs: [sdist, wheels]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/taglib-pybind
+    permissions:
+      id-token: write  # PyPI's trusted publishing: no token is stored in the repository
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

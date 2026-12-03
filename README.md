@@ -56,14 +56,19 @@ while it writes.
 
 ## Building
 
-Built with scikit-build-core and pybind11; TagLib 2.3.2 is downloaded (checked against its SHA-256) and built in as a
-static library. Building from source needs a C++17 compiler, Git (to apply the changes in patches/), network access
-for TagLib's archive, and CMake 3.24 or later (pip installs one if the system's is older):
+Wheels are built for CPython 3.9 and later on Linux (glibc and musl), macOS and Windows, x86-64 and ARM64.
+
+Built with scikit-build-core and pybind11; TagLib 2.3.2 is built in as a static library, from the archive in the
+sdist or, from a git checkout, downloaded (and checked against its SHA-256). Building from source needs a C++17
+compiler, Git (to apply the changes in patches/) and CMake 3.24 or later (pip installs one if the system's is older):
 
 ```bash
 pip install .                                    # this machine's architecture
 ARCHFLAGS="-arch arm64 -arch x86_64" pip wheel .  # a macOS universal2 wheel
 ```
+
+`.github/workflows/wheels.yml` builds and tests the sdist and the wheels, and publishes them when a GitHub release is
+published: see docs/releasing.md.
 
 ## Tests
 
@@ -78,7 +83,7 @@ TAGLIB_PYBIND_BIG_TESTS=1 python -m unittest -v   # also the tests that need mor
 
 A test is skipped only when ffmpeg or one of its encoders is missing, or the platform lacks what it tests.
 `.github/workflows/tests.yml` runs the suite on Linux (x86-64 and ARM), macOS and Windows on every push, and builds
-once with the oldest build tools the project declares.
+once with the oldest build tools the project declares; the wheels workflow runs it against every wheel.
 
 ## Licences
 

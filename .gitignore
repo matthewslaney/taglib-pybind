@@ -5,3 +5,4 @@ __pycache__/
 dist/
 wheelhouse/
 .DS_Store
+third_party/

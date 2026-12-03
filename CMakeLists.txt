@@ -7,9 +7,15 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # TagLib, built into the module as a static library (TagLib may be used under the MPL 1.1, which allows that; its
 # licence and source notice go with the wheel), with the fixes in patches/ applied until TagLib releases them.
-# TAGLIB_PYBIND_TAGLIB_ARCHIVE may point at a local copy of the same archive.
-set(TAGLIB_PYBIND_TAGLIB_ARCHIVE "https://github.com/taglib/taglib/releases/download/v2.3.2/taglib-2.3.2.tar.gz"
-    CACHE STRING "TagLib source archive (URL or path)")
+# An sdist carries the archive in third_party/, so building it needs no download; TAGLIB_PYBIND_TAGLIB_ARCHIVE may
+# point at another copy of the same archive.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/taglib-2.3.2.tar.gz")
+  set(taglib_archive "${CMAKE_CURRENT_SOURCE_DIR}/third_party/taglib-2.3.2.tar.gz")
+else()
+  set(taglib_archive "https://github.com/taglib/taglib/releases/download/v2.3.2/taglib-2.3.2.tar.gz")
+endif()
+set(TAGLIB_PYBIND_TAGLIB_ARCHIVE "${taglib_archive}" CACHE STRING "TagLib source archive (URL or path)")
+message(STATUS "TagLib source: ${TAGLIB_PYBIND_TAGLIB_ARCHIVE}")
 find_package(Git REQUIRED)  # applies patches/ to TagLib's source
 include(FetchContent)
 FetchContent_Declare(taglib

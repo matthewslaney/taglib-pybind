@@ -22,3 +22,29 @@ test = ["mutagen>=1.47"]  # the tests also need ffmpeg and ffprobe on PATH
 minimum-version = "build-system.requires"
 build-dir = "build/{wheel_tag}"
 install.components = ["taglib_pybind"]
+# A release's sdist carries TagLib's source archive, so that it builds offline (docs/releasing.md); git doesn't
+sdist.include = ["third_party/taglib-2.3.2.tar.gz"]
+
+# Wheels for PyPI, built by .github/workflows/wheels.yml: CPython 3.9 and later on Linux (glibc and musl), macOS and
+# Windows, x86-64 and ARM64
+[tool.cibuildwheel]
+build-verbosity = 1
+test-groups = ["test"]
+test-sources = ["tests"]
+test-command = "python -m unittest discover -s tests -t . -v"
+
+# Git applies patches/ to TagLib; ffmpeg makes the tests' audio, so that the wheels are tested as tests.yml tests a
+# build
+[tool.cibuildwheel.linux]
+before-all = "sh {project}/ci/cibw-before-all-linux.sh"
+
+[tool.cibuildwheel.macos]
+before-all = "command -v ffmpeg || brew install ffmpeg"
+
+[tool.cibuildwheel.windows]
+before-all = "where ffmpeg || choco install ffmpeg -y --no-progress"
+
+[[tool.cibuildwheel.overrides]]
+select = "*-macosx_x86_64"
+# one target for every Python (3.14 needs 10.15), which has all of C++17's standard library
+environment = { MACOSX_DEPLOYMENT_TARGET = "10.15" }
