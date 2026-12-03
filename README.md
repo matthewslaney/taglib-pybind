@@ -77,6 +77,8 @@ TAGLIB_PYBIND_BIG_TESTS=1 python -m unittest -v   # also the tests that need mor
 ```
 
 A test is skipped only when ffmpeg or one of its encoders is missing, or the platform lacks what it tests.
+`.github/workflows/tests.yml` runs the suite on Linux (x86-64 and ARM), macOS and Windows on every push, and builds
+once with the oldest build tools the project declares.
 
 ## Licences
 
