@@ -90,4 +90,4 @@ it, and those changes (patches/) are included with every wheel. pybind11 is BSD 
 
 - `0001-rfind-matches-across-buffers.patch`: `File::rfind` (searching backwards) missed a match spanning two of its
   1024-byte buffers. Ogg files lost their last page to it: about 1 in 340 reported a length a page short, or 0 when
-  the file had one audio page. To be offered to TagLib.
+  the file had one audio page. TagLib merged the same fix (#1497) after 2.3.2; the patch goes when a release has it.

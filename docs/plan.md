@@ -59,8 +59,4 @@ check helps; it is never a dependency of the package.
 
 ## Upstream
 
-| Fix | Status |
-|---|---|
-| `File::rfind` misses a match spanning two buffers (`patches/0001`) | patch and test ready to offer |
-| XiphComment upper-cases field names and ends values at a zero byte | to raise as an issue first: a behaviour change |
-| CommentsFrame ends text at a zero byte; TCON reads a genre starting with "(" as ID3v1 numbers | to raise as an issue first |
+Fixes and issues to offer TagLib, with their status, are in docs/upstream.md.
