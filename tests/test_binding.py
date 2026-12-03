@@ -352,6 +352,8 @@ class TestSaveSafety(BindingCase):
         a = self.audio("a.mp3", tags={"TITLE": ["A"]})
         b = self.audio("b.mp3", tags={"TITLE": ["B"]})
         with taglib_pybind.File(a) as f:
+            # moved away first: os.replace() can't replace a file another handle has open on Windows
+            os.replace(a, self.dir / "old.mp3")
             os.replace(b, a)
             replacement = a.read_bytes()
             f.id3v2_add("TPE1", b"\x03x")

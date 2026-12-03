@@ -29,7 +29,9 @@ was. After a failed save the `File` is read again from disk, and its unsaved edi
 - the file keeps its permissions (and its owner and group where the process may set them), but a hard link to it
   keeps the old contents; a symbolic link is followed, so the file it points to is the one replaced;
 - `save()` refuses (with `Error`) to write a file that was replaced, moved or changed since it was opened or last
-  saved, for example by another `File` on the same path: open it again to edit it.
+  saved, for example by another `File` on the same path: open it again to edit it;
+- on Windows the file is replaced while other programs have it open, as on macOS and Linux, if they let it be deleted
+  (most do). Before Windows 10 1709, and on FAT drives, a file another program has open can't be saved.
 
 A `File` can be shared between threads: its methods run one at a time, and `save()` lets other Python threads run
 while it writes.

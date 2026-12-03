@@ -32,6 +32,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <map>
 #include <memory>
@@ -304,11 +305,43 @@ int make_temp(const Path &target, Path &tmp) {
 
 bool copy_metadata(int, const Identity &) { return true; }
 
+// SetFileInformationByHandle's FileRenameInfoEx (Windows 10 1709 and later), declared here as older SDK headers leave
+// it out
+struct RenameInfoEx {
+  DWORD flags;
+  HANDLE root_directory;
+  DWORD file_name_length;
+  WCHAR file_name[1];
+};
+constexpr DWORD RENAME_REPLACE_IF_EXISTS = 0x1, RENAME_POSIX_SEMANTICS = 0x2;
+constexpr auto FILE_RENAME_INFO_EX = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
+
+// Rename `from` over `to` as POSIX does: `to`'s name is replaced even while other programs have it open (allowing it
+// to be deleted, as most do, and as this module does), and they go on reading the old file
+bool posix_rename(const Path &from, const Path &to) {
+  HANDLE h = CreateFileW(from.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if(h == INVALID_HANDLE_VALUE)
+    return false;
+  size_t name_bytes = to.size() * sizeof(WCHAR);
+  std::vector<unsigned char> buf(sizeof(RenameInfoEx) + name_bytes);
+  auto *info = reinterpret_cast<RenameInfoEx *>(buf.data());
+  info->flags = RENAME_REPLACE_IF_EXISTS | RENAME_POSIX_SEMANTICS;
+  info->root_directory = nullptr;
+  info->file_name_length = static_cast<DWORD>(name_bytes);
+  std::memcpy(info->file_name, to.c_str(), name_bytes);
+  BOOL ok = SetFileInformationByHandle(h, FILE_RENAME_INFO_EX, info, static_cast<DWORD>(buf.size()));
+  CloseHandle(h);
+  return ok != 0;
+}
+
 bool replace(const Path &from, const Path &to) {
   // Antivirus scanners and the search indexer open new files for a moment; wait for them (up to about a second)
   DWORD e = 0;
   for(int attempt = 0; attempt < 20; attempt++) {
-    if(MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    // a plain rename where POSIX semantics aren't there (Windows before 10 1709, FAT): it fails while `to` is open
+    if(posix_rename(from, to) ||
+       MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
       return true;
     e = GetLastError();
     if(e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED && e != ERROR_LOCK_VIOLATION)
