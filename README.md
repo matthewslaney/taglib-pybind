@@ -20,7 +20,8 @@ with taglib_pybind.File("song.mp3") as f:
 Python's own `OSError`.
 
 Built with scikit-build-core and pybind11; TagLib 2.3.2 is downloaded (checked against its SHA-256) and built in as a
-static library:
+static library. Building from source needs a C++17 compiler, Git (to apply the changes in patches/), network access
+for TagLib's archive, and CMake 3.24 or later (pip installs one if the system's is older):
 
 ```bash
 pip install .                                    # this machine's architecture
@@ -29,9 +30,9 @@ ARCHFLAGS="-arch arm64 -arch x86_64" pip wheel .  # a macOS universal2 wheel
 
 ## Licences
 
-taglib-pybind is MIT licensed (LICENSE). TagLib is used under the Mozilla Public License 1.1 (licenses/TagLib-COPYING.MPL):
-its source is at https://github.com/taglib/taglib/releases/tag/v2.3.2, and the changes made to it are in patches/.
-pybind11 is BSD licensed (licenses/pybind11-LICENSE).
+taglib-pybind is MIT licensed (LICENSE). TagLib is used under the Mozilla Public License 1.1
+(licenses/TagLib-COPYING.MPL); licenses/TagLib-SOURCE.txt says where its source is and which changes were made to
+it, and those changes (patches/) are included with every wheel. pybind11 is BSD licensed (licenses/pybind11-LICENSE).
 
 ## Changes to TagLib
 

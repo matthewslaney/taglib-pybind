@@ -1,0 +1,17 @@
+TagLib source for this distribution of taglib-pybind
+====================================================
+
+The taglib_pybind extension module contains TagLib 2.3.2, compiled in as a static library. TagLib is used under the
+Mozilla Public License 1.1 (TagLib-COPYING.MPL, next to this file).
+
+TagLib's source code, as released:
+    https://github.com/taglib/taglib/releases/download/v2.3.2/taglib-2.3.2.tar.gz
+    SHA-256 3ca2d8afaa7f1cf7f6ed10e511ebc368bfacd6dcaa3dbfa690b89e502e8963dc
+
+Changes made to that source before it was compiled, each as a patch for `git apply` in the extracted archive:
+    patches/0001-rfind-matches-across-buffers.patch
+
+The patches are included with every wheel and source distribution of taglib-pybind (in a wheel, under
+taglib_pybind-<version>.dist-info/licenses/patches/), so the archive above plus those patches is the exact TagLib
+source this module was built from. The build (CMakeLists.txt in the source distribution) downloads the archive,
+checks its SHA-256 and applies the patches.

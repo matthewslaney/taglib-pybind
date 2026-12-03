@@ -1,5 +1,6 @@
 [build-system]
-requires = ["scikit-build-core>=0.10", "pybind11>=2.13"]
+# 0.11: the first scikit-build-core to write PEP 639 licence metadata (license expression and license-files)
+requires = ["scikit-build-core>=0.11", "pybind11>=2.13"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -7,9 +8,15 @@ name = "taglib-pybind"
 version = "0.1.0"
 description = "TagLib's ID3v2 frames, MP4 items and Vorbis comments, read and written as they are stored"
 readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE", "licenses/*"]
+# The binding is MIT; a wheel also contains TagLib (used under the MPL 1.1) and code from pybind11's headers (BSD)
+license = "MIT AND MPL-1.1 AND BSD-3-Clause"
+# patches/ holds the changes made to TagLib's MPL-covered source, so every wheel carries them (see
+# licenses/TagLib-SOURCE.txt)
+license-files = ["LICENSE", "licenses/*", "patches/*"]
 requires-python = ">=3.9"
+
+[dependency-groups]
+test = ["mutagen>=1.47"]  # the tests also need ffmpeg and ffprobe on PATH
 
 [tool.scikit-build]
 minimum-version = "build-system.requires"

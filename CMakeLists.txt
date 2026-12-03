@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.24)  # FetchContent's DOWNLOAD_EXTRACT_TIMESTAMP
 project(taglib_pybind LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -10,18 +10,20 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # TAGLIB_PYBIND_TAGLIB_ARCHIVE may point at a local copy of the same archive.
 set(TAGLIB_PYBIND_TAGLIB_ARCHIVE "https://github.com/taglib/taglib/releases/download/v2.3.2/taglib-2.3.2.tar.gz"
     CACHE STRING "TagLib source archive (URL or path)")
+find_package(Git REQUIRED)  # applies patches/ to TagLib's source
 include(FetchContent)
 FetchContent_Declare(taglib
   URL "${TAGLIB_PYBIND_TAGLIB_ARCHIVE}"
   URL_HASH SHA256=3ca2d8afaa7f1cf7f6ed10e511ebc368bfacd6dcaa3dbfa690b89e502e8963dc
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-  PATCH_COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/patches/0001-rfind-matches-across-buffers.patch")
+  PATCH_COMMAND "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_SOURCE_DIR}/patches/0001-rfind-matches-across-buffers.patch")
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(BUILD_BINDINGS OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(VISIBILITY_HIDDEN ON CACHE BOOL "" FORCE)
-set(WITH_ZLIB OFF CACHE BOOL "" FORCE)  # only for compressed ID3v2 frames, which almost nothing writes
+set(WITH_ZLIB OFF CACHE BOOL "" FORCE)  # only for compressed ID3v2 frames, which almost nothing writes (a tag
+                                        # with one isn't saved: see src/taglib_pybind.cpp)
 foreach(format APE ASF DSF MATROSKA MOD SHORTEN TRUEAUDIO)
   set(WITH_${format} OFF CACHE BOOL "" FORCE)
 endforeach()
