@@ -42,6 +42,7 @@ before-all = "sh {project}/ci/cibw-before-all-linux.sh"
 before-all = "command -v ffmpeg || brew install ffmpeg"
 
 [tool.cibuildwheel.windows]
+archs = ["auto64"]  # AMD64 and ARM64, not 32-bit x86
 before-all = "where ffmpeg || choco install ffmpeg -y --no-progress"
 
 [[tool.cibuildwheel.overrides]]

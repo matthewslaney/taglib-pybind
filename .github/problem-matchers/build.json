@@ -1,0 +1,38 @@
+{
+  "problemMatcher": [
+    {
+      "owner": "taglib-pybind-msvc",
+      "pattern": [
+        {
+          "regexp": "^\\s*(.+?)\\((\\d+)(?:,(\\d+))?\\)\\s*:\\s+(?:fatal\\s+)?error\\s+(\\w+\\d+)\\s*:\\s*(.*)$",
+          "file": 1,
+          "line": 2,
+          "column": 3,
+          "code": 4,
+          "message": 5
+        }
+      ]
+    },
+    {
+      "owner": "taglib-pybind-gcc",
+      "pattern": [
+        {
+          "regexp": "^\\s*(.+?):(\\d+):(\\d+):\\s+(?:fatal\\s+)?error:\\s+(.*)$",
+          "file": 1,
+          "line": 2,
+          "column": 3,
+          "message": 4
+        }
+      ]
+    },
+    {
+      "owner": "taglib-pybind-build",
+      "pattern": [
+        {
+          "regexp": "^\\s*((?:CMake Error|error:|ERROR:)\\s.*)$",
+          "message": 1
+        }
+      ]
+    }
+  ]
+}

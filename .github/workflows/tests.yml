@@ -14,9 +14,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  PYTHONIOENCODING: utf-8
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+
 jobs:
   test:
-    name: ${{ matrix.name || format('{0}, Python {1}', matrix.os, matrix.python) }}
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -26,13 +30,6 @@ jobs:
         include:
           - os: ubuntu-24.04  # setup-python has no Python 3.9 for later Ubuntu releases
             python: "3.9"     # requires-python's minimum
-          - os: ubuntu-latest
-            python: "3.13"
-            min-tools: true  # the oldest build tools pyproject.toml and CMakeLists.txt allow
-            name: ubuntu-latest, minimum build tools
-    env:
-      PYTHONIOENCODING: utf-8
-      CMAKE_BUILD_PARALLEL_LEVEL: 4
     steps:
       - uses: actions/checkout@v7
 
@@ -52,30 +49,52 @@ jobs:
         if: runner.os == 'Windows'
         run: choco install ffmpeg -y --no-progress
 
-      - name: Pin the minimum build tools
-        if: matrix.min-tools
-        run: |
-          python -m pip install "cmake==3.24.3"
-          # scikit-build-core takes the newest CMake on PATH unless told which one to use
-          echo "CMAKE_EXECUTABLE=$(python -c 'import cmake, os; print(os.path.join(cmake.CMAKE_BIN_DIR, "cmake"))')" >> "$GITHUB_ENV"
-          printf 'scikit-build-core==0.11.0\npybind11==2.13.0\n' > "$RUNNER_TEMP/constraints.txt"
-          echo "PIP_CONSTRAINT=$RUNNER_TEMP/constraints.txt" >> "$GITHUB_ENV"
-
       - name: Build and install
-        if: ${{ !matrix.min-tools }}
-        run: python -m pip install -v .
-
-      - name: Build and install with the minimum build tools
-        if: matrix.min-tools
         run: |
-          set -o pipefail
-          python -m pip install -v . 2>&1 | tee "$RUNNER_TEMP/build.log"
-          # fail if the pins didn't take: the build must have used exactly these
-          grep "scikit-build-core 0.11.0 using CMake 3.24.3" "$RUNNER_TEMP/build.log"
-          grep -E "Successfully installed .*pybind11-2\.13\.0" "$RUNNER_TEMP/build.log"
+          echo "::add-matcher::.github/problem-matchers/build.json"
+          python -m pip install -v .
 
       - name: Install the test dependencies
         run: python -m pip install mutagen
 
       - name: Test
         run: python -m unittest -v
+
+  # The oldest build tools pyproject.toml and CMakeLists.txt allow
+  minimum-tools:
+    name: ubuntu-latest, minimum build tools
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Pin the minimum build tools
+        run: |
+          python -m pip install "cmake==3.24.3"
+          # scikit-build-core takes the newest CMake on PATH unless told which one to use
+          echo "CMAKE_EXECUTABLE=$(python -c 'import cmake, os; print(os.path.join(cmake.CMAKE_BIN_DIR, "cmake"))')" >> "$GITHUB_ENV"
+          # pip applies build constraints, not PIP_CONSTRAINT, to the isolated build environment
+          printf 'scikit-build-core==0.11.0\npybind11==2.13.0\n' > "$RUNNER_TEMP/build-constraints.txt"
+          echo "PIP_BUILD_CONSTRAINT=$RUNNER_TEMP/build-constraints.txt" >> "$GITHUB_ENV"
+
+      - name: Build and install with the minimum build tools
+        run: |
+          echo "::add-matcher::.github/problem-matchers/build.json"
+          set -o pipefail
+          python -m pip install -v . 2>&1 | tee "$RUNNER_TEMP/build.log"
+          # fail if the pins didn't take: the build must have used exactly these
+          for pattern in "scikit-build-core 0\.11\.0 using CMake 3\.24\.3" "Successfully installed .*pybind11-2\.13\.0"; do
+            grep -E "$pattern" "$RUNNER_TEMP/build.log" || {
+              echo "::error::the build didn't use the minimum tools ($pattern): $(grep -E 'using CMake|Successfully installed' "$RUNNER_TEMP/build.log" | tr '\n' ' ')"
+              exit 1
+            }
+          done
+
+      - name: Test
+        run: python -m pip install mutagen && python -m unittest -v

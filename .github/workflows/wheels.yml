@@ -53,6 +53,7 @@ jobs:
 
       - name: Build and install from the sdist, with its own copy of TagLib
         run: |
+          echo "::add-matcher::.github/problem-matchers/build.json"
           set -o pipefail
           python -m pip install -v dist/*.tar.gz 2>&1 | tee build.log
           grep "TagLib source: .*/third_party/taglib-2.3.2.tar.gz" build.log
@@ -78,6 +79,9 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-latest, windows-latest, windows-11-arm]
     steps:
       - uses: actions/checkout@v7
+
+      - name: Show compiler and CMake errors as annotations
+        run: echo "::add-matcher::.github/problem-matchers/build.json"
 
       - uses: pypa/cibuildwheel@v4.3.5
 

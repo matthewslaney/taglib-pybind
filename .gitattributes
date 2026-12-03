@@ -1,0 +1,2 @@
+# patches/ are applied with git apply to TagLib's LF sources: keep them LF on Windows checkouts too
+*.patch text eol=lf
