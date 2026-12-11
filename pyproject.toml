@@ -43,6 +43,9 @@ before-all = "command -v ffmpeg || brew install ffmpeg"
 
 [tool.cibuildwheel.windows]
 archs = ["auto64"]  # AMD64 and ARM64, not 32-bit x86
+# Free-threaded CPython's build fails on Windows. The module doesn't declare free-threading support (CPython turns the
+# GIL back on when it's imported), so those wheels would add little anyway.
+skip = ["cp3??t-*"]
 before-all = "where ffmpeg || choco install ffmpeg -y --no-progress"
 
 [[tool.cibuildwheel.overrides]]
