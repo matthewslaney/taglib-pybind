@@ -75,8 +75,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # x86-64 and ARM64 each: Linux (manylinux and musllinux wheels), macOS, Windows
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-latest, windows-latest, windows-11-arm]
+        # x86-64 and ARM64 each: Linux (manylinux and musllinux wheels), Windows. macOS builds both on Apple silicon
+        # and tests the x86-64 wheels under Rosetta (pyproject.toml).
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
     steps:
       - uses: actions/checkout@v7
 

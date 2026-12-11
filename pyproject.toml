@@ -39,6 +39,9 @@ test-command = "python -m unittest discover -s tests -t . -v"
 before-all = "sh {project}/ci/cibw-before-all-linux.sh"
 
 [tool.cibuildwheel.macos]
+# Both from an Apple silicon runner, which tests the x86-64 wheels under Rosetta: Homebrew no longer supports Intel
+# Macs (it builds ffmpeg from source there, and that fails), and GitHub is retiring its Intel macOS runners
+archs = ["x86_64", "arm64"]
 before-all = "command -v ffmpeg || brew install ffmpeg"
 
 [tool.cibuildwheel.windows]
