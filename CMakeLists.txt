@@ -33,6 +33,12 @@ set(WITH_ZLIB OFF CACHE BOOL "" FORCE)  # only for compressed ID3v2 frames, whic
 foreach(format APE ASF DSF MATROSKA MOD SHORTEN TRUEAUDIO)
   set(WITH_${format} OFF CACHE BOOL "" FORCE)
 endforeach()
+# With MSVC, link the C++ runtime (its standard library and VCRuntime) into the module, TagLib included, instead of
+# loading msvcp140.dll and vcruntime140.dll: a machine may lack them, or have them older than the compiler, which
+# Microsoft doesn't support, and a wheel that bundles them bundles whichever copy the build machine had. The Universal
+# CRT, part of Windows 10 and later and the one Python uses, stays a DLL (the link options below); this is the "hybrid
+# CRT". pybind11 gives such a build its own ABI tag, so it never shares state with modules that use the DLLs.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 FetchContent_MakeAvailable(taglib)
 
 find_package(pybind11 CONFIG REQUIRED)
@@ -40,6 +46,8 @@ pybind11_add_module(taglib_pybind src/taglib_pybind.cpp)
 target_link_libraries(taglib_pybind PRIVATE tag)
 if(MSVC)
   target_compile_options(taglib_pybind PRIVATE /W4)
+  target_link_options(taglib_pybind PRIVATE
+    "/NODEFAULTLIB:libucrt$<$<CONFIG:Debug>:d>.lib" "/DEFAULTLIB:ucrt$<$<CONFIG:Debug>:d>.lib")
 else()
   target_compile_options(taglib_pybind PRIVATE -Wall -Wextra -Wpedantic)
 endif()

@@ -58,7 +58,9 @@ while it writes.
 
 ## Building
 
-Wheels are built for CPython 3.9 and later on Linux (glibc and musl), macOS and Windows, x86-64 and ARM64.
+Wheels are built for CPython 3.9 and later on Linux (glibc and musl), macOS and Windows, x86-64 and ARM64. The
+Windows module has the C++ runtime built in, so it doesn't need the Visual C++ Redistributable; Windows has no
+free-threaded wheels.
 
 Built with scikit-build-core and pybind11; TagLib 2.3.2 is built in as a static library, from the archive in the
 sdist or, from a git checkout, downloaded (and checked against its SHA-256). Building from source needs a C++17
