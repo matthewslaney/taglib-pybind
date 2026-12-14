@@ -32,6 +32,7 @@ from tests.support import (
 
 PADDED = "\x01\x01AQFDT0xPUgAAAAAEAP8=" + "\x00" * 40  # Serato Ogg cue data (NUL-padded)
 IS_ROOT = getattr(os, "geteuid", lambda: -1)() == 0
+UNPRIVILEGED_ID = 65534
 
 
 def flac_blocks(data: bytes):
@@ -90,11 +91,36 @@ def temp_files(directory: Path):
 
 class BindingCase(unittest.TestCase):
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp(prefix="taglib_pybind_"))
+        # Permission tests run a child as an unprivileged UID even when the suite runs as root.
+        self.dir = Path(tempfile.mkdtemp(prefix="taglib_pybind_", dir="/tmp" if IS_ROOT else None))
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
     def audio(self, name, **kw):
         return make_audio(self.dir / name, **kw)
+
+    def give_permission_fixture_to_child(self, *paths):
+        if IS_ROOT:
+            for path in (self.dir, *paths):
+                os.chown(path, UNPRIVILEGED_ID, UNPRIVILEGED_ID)
+
+    def check_permissions(self, script, *paths):
+        drop_privileges = textwrap.dedent(f"""
+            import os, sys, unittest, taglib_pybind
+            from pathlib import Path
+            if getattr(os, "geteuid", lambda: -1)() == 0:
+                os.setgroups([])
+                os.setgid({UNPRIVILEGED_ID})
+                os.setuid({UNPRIVILEGED_ID})
+            check = unittest.TestCase()
+        """)
+        result = subprocess.run([sys.executable, "-c", drop_privileges + textwrap.dedent(script), *map(str, paths)],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def deny_windows_access(self, path, access):
+        principal = "*S-1-1-0"  # Everyone
+        subprocess.run(["icacls", str(path), "/deny", f"{principal}:({access})"], check=True, capture_output=True)
+        self.addCleanup(subprocess.run, ["icacls", str(path), "/remove:d", principal], check=True, capture_output=True)
 
 
 class TestOpeningClosingAndProperties(BindingCase):
@@ -169,7 +195,11 @@ class TestOpeningClosingAndProperties(BindingCase):
         try:
             os.rename(os.fsencode(str(src)), raw)
         except OSError as e:
-            self.skipTest(f"this filesystem won't store a non-UTF-8 name: {e}")
+            if e.errno in (errno.EILSEQ, errno.EINVAL, errno.ENOTSUP) or (
+                sys.platform == "darwin" and e.errno == errno.EPERM
+            ):
+                self.skipTest(f"the test filesystem rejects non-UTF-8 filenames: {e.strerror}")
+            raise
         name = os.fsdecode(raw)  # "caf\udce9.mp3"
         with taglib_pybind.File(name) as f:
             f.id3v2_add("TIT2", b"\x03bytes")
@@ -210,20 +240,25 @@ class TestOpeningClosingAndProperties(BindingCase):
                                 capture_output=True, text=True, timeout=10)
         self.assertIn("not a regular file", result.stdout)
 
-    @unittest.skipIf(os.name == "nt" or IS_ROOT, "needs POSIX permissions that apply to this user")
     def test_permissions_on_open_and_save(self):
         unreadable = self.audio("unreadable.flac")
-        unreadable.chmod(0)
-        self.addCleanup(unreadable.chmod, stat.S_IRUSR | stat.S_IWUSR)
-        self.assertRaises(PermissionError, taglib_pybind.File, unreadable)
-
         ro = self.audio("ro.flac")
+        self.give_permission_fixture_to_child(unreadable, ro)
+        if os.name == "nt":
+            self.deny_windows_access(unreadable, "RD")
+        else:
+            unreadable.chmod(0)
+            self.addCleanup(unreadable.chmod, stat.S_IRUSR | stat.S_IWUSR)
         ro.chmod(stat.S_IRUSR)
         self.addCleanup(ro.chmod, stat.S_IRUSR | stat.S_IWUSR)
-        with taglib_pybind.File(ro) as f:
-            self.assertTrue(f.read_only)
-            f.xiph_set("TITLE", ["x"])
-            self.assertRaises(PermissionError, f.save)
+        self.check_permissions("""
+            unreadable, read_only = map(Path, sys.argv[1:])
+            check.assertRaises(PermissionError, taglib_pybind.File, unreadable)
+            with taglib_pybind.File(read_only) as f:
+                check.assertTrue(f.read_only)
+                f.xiph_set("TITLE", ["x"])
+                check.assertRaises(PermissionError, f.save)
+        """, unreadable, ro)
 
     def test_close_and_context_manager(self):
         p = self.audio("a.mp3")
@@ -464,6 +499,12 @@ class TestSaveSafety(BindingCase):
                     self.fail("both save processes must open the original file before either can save")
                 time.sleep(0.001)
             start.touch()
+            deadline = time.monotonic() + 20
+            while any(proc.poll() is None for proc in processes):
+                self.assertLessEqual(len(temp_files(self.dir)), 1, "both processes entered the copy phase")
+                if time.monotonic() >= deadline:
+                    self.fail("the save processes did not finish")
+                time.sleep(0.001)
             results = []
             for proc in processes:
                 output, errors = proc.communicate(timeout=20)
@@ -478,7 +519,6 @@ class TestSaveSafety(BindingCase):
         self.assertEqual(WAVE(p).tags["TIT2"].text, [titles[results.index("saved")]])
         self.assertEqual(temp_files(self.dir), [])
 
-    @unittest.skipIf(os.name == "nt", "os.replace cannot overwrite an open target on Windows")
     def test_external_replacement_during_copy_survives(self):
         p = self.audio("original.wav")
         with p.open("r+b") as audio:
@@ -488,18 +528,28 @@ class TestSaveSafety(BindingCase):
 
         def replace_during_copy():
             deadline = time.monotonic() + 10
+            moved = self.dir / "old.wav"
             while time.monotonic() < deadline:
-                if temp_files(self.dir):
-                    os.replace(replacement, p)
-                    return
+                try:
+                    copying = any((self.dir / name).stat().st_size > 0 for name in temp_files(self.dir))
+                    if copying:
+                        if os.name == "nt" and not moved.exists():
+                            # Windows permits moving the open file to an unused name.
+                            os.replace(p, moved)
+                        os.replace(replacement, p)
+                        return
+                except (FileNotFoundError, PermissionError):
+                    # The copy can disappear or briefly hold the original without delete sharing.
+                    if os.name != "nt":
+                        raise
                 time.sleep(0.001)
-            self.fail("save never created a temporary copy")
+            self.fail("could not replace the original while the save was working on its copy")
 
         with taglib_pybind.File(p) as f:
             f.id3v2_add("TIT2", b"\x03Ours")
             with ThreadPoolExecutor(max_workers=1) as pool:
                 external = pool.submit(replace_during_copy)
-                self.assertRaisesRegex(taglib_pybind.Error, "replaced after it was opened", f.save)
+                self.assertRaisesRegex(taglib_pybind.Error, "was (replaced|moved or deleted) after it was opened", f.save)
                 external.result()
         self.assertEqual(p.read_bytes(), expected)
         self.assertEqual(temp_files(self.dir), [])
@@ -553,18 +603,24 @@ class TestSaveSafety(BindingCase):
         self.assertEqual(ID3(here / "a.mp3")["TIT2"].text, ["here"])
         self.assertEqual((there / "a.mp3").read_bytes(), other)
 
-    @unittest.skipIf(os.name == "nt", "symlinks and modes are POSIX here")
     def test_symlink_and_permissions_survive_save(self):
         target = self.audio("target.mp3")
-        target.chmod(0o640)
+        if os.name != "nt":
+            target.chmod(0o640)
         link = self.dir / "link.mp3"
-        link.symlink_to(target.name)
+        try:
+            link.symlink_to(target.name)
+        except OSError as error:
+            if os.name == "nt" and error.winerror == 1314:
+                self.skipTest("Windows denied the privilege required to create a symbolic link")
+            raise
         with taglib_pybind.File(link) as f:
             f.id3v2_add("TIT2", b"\x03linked")
             f.save()
         self.assertTrue(link.is_symlink())
         self.assertEqual(ID3(target)["TIT2"].text, ["linked"])
-        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
         self.assertEqual(temp_files(self.dir), [])
 
     @unittest.skipUnless(sys.platform == "darwin", "needs macOS ACL and xattr tools")
@@ -618,19 +674,24 @@ class TestSaveSafety(BindingCase):
         self.assertEqual(stream.read_bytes(), b"raw\0data")
         self.assertEqual(subprocess.check_output(["icacls", str(p)]), before)
 
-    @unittest.skipIf(os.name == "nt" or IS_ROOT, "needs POSIX directory permissions that apply to this user")
     def test_unwritable_directory_raises_and_keeps_the_file(self):
         sub = self.dir / "ro"
         sub.mkdir()
         p = make_audio(sub / "a.flac")
         before = p.read_bytes()
-        sub.chmod(stat.S_IRUSR | stat.S_IXUSR)
-        self.addCleanup(sub.chmod, stat.S_IRWXU)
-        with taglib_pybind.File(p) as f:
-            self.assertFalse(f.read_only)
-            f.xiph_set("TITLE", ["x"])
-            self.assertRaises(PermissionError, f.save)
-            self.assertNotIn(("TITLE", "x"), f.xiph_fields())  # reloaded from the file
+        self.give_permission_fixture_to_child(sub, p)
+        if os.name == "nt":
+            self.deny_windows_access(sub, "WD")
+        else:
+            sub.chmod(stat.S_IRUSR | stat.S_IXUSR)
+            self.addCleanup(sub.chmod, stat.S_IRWXU)
+        self.check_permissions("""
+            with taglib_pybind.File(sys.argv[1]) as f:
+                check.assertFalse(f.read_only)
+                f.xiph_set("TITLE", ["x"])
+                check.assertRaises(PermissionError, f.save)
+                check.assertNotIn(("TITLE", "x"), f.xiph_fields())
+        """, p)
         self.assertEqual(p.read_bytes(), before)
 
     def test_same_handle_used_from_many_threads(self):
@@ -1093,7 +1154,6 @@ class TestId3v2PreservationAndVersions(BindingCase):
             self.assertEqual(frames[0]["text"], ["Artist"])
             f.save(4)
 
-    @unittest.skipUnless(os.environ.get("TAGLIB_PYBIND_BIG_TESTS"), "allocates over 1 GiB; set TAGLIB_PYBIND_BIG_TESTS=1")
     def test_tag_larger_than_its_size_field_is_refused(self):
         p = self.audio("a.mp3", extra_args=["-id3v2_version", "0"])
         p.write_bytes(id3v2_tag([id3v2_frame("TIT2", b"\x03Title\x00")]) + p.read_bytes())  # TagLib would drop the 0

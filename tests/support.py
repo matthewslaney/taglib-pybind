@@ -4,7 +4,6 @@ import random
 import shutil
 import struct
 import subprocess
-import unittest
 import zlib
 from pathlib import Path
 
@@ -28,11 +27,11 @@ def _ffmpeg_encoders():
 
 
 def require_ffmpeg(encoder=None):
-    """Skip the test when ffmpeg, or one of its encoders, isn't installed. Nothing else is a reason to skip."""
+    """Report a missing fixture dependency as a test setup failure."""
     if not FFMPEG:
-        raise unittest.SkipTest("ffmpeg not installed")
+        raise RuntimeError("the test suite requires ffmpeg on PATH")
     if encoder and encoder not in _ffmpeg_encoders():
-        raise unittest.SkipTest(f"this ffmpeg has no {encoder} encoder")
+        raise RuntimeError(f"the test suite requires ffmpeg with the {encoder} encoder")
 
 
 def make_audio(path, tags=None, seconds=0.5, extra_args=(), frequency=440):

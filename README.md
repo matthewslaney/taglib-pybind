@@ -87,10 +87,10 @@ the extension first, then run the tests against the installed copy:
 ```bash
 pip install . && pip install --group test        # or: pip install mutagen
 python -m unittest -v
-TAGLIB_PYBIND_BIG_TESTS=1 python -m unittest -v   # also the tests that need more than 1 GiB of memory
 ```
 
-Some tests require a particular platform, filesystem capability, or ffmpeg encoder. The large-tag test is opt-in.
+The default suite includes the large-tag test, which needs more than 1 GiB of memory. Some tests require a
+particular platform or filesystem capability. Missing ffmpeg encoders are test setup errors.
 `.github/workflows/tests.yml` runs the suite on Linux (x86-64 and ARM), macOS and Windows on every push, and builds
 once with the oldest build tools the project declares; the release workflow runs it against every wheel.
 
