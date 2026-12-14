@@ -306,6 +306,48 @@ class TestOpeningClosingAndProperties(BindingCase):
 class TestSaveSafety(BindingCase):
     """A save writes a copy and renames it over the file, and refuses to write over a file it no longer knows."""
 
+    def test_save_without_edits_keeps_identity_and_contents_across_formats(self):
+        for extension in (".mp3", ".aac", ".wav", ".m4a", ".mp4", ".ogg", ".opus", ".flac"):
+            with self.subTest(extension=extension):
+                p = self.audio("unchanged" + extension)
+                before = p.read_bytes()
+                original = p.stat()
+                with taglib_pybind.File(p) as f:
+                    f.save()
+                self.assertTrue(os.path.samestat(original, p.stat()))
+                self.assertEqual(p.stat().st_mtime_ns, original.st_mtime_ns)
+                self.assertEqual(p.read_bytes(), before)
+        self.assertEqual(temp_files(self.dir), [])
+
+    def test_explicit_id3_version_still_converts_a_tag_without_edits(self):
+        p = self.audio("a.mp3", tags={"TITLE": ["Same"]}, extra_args=["-id3v2_version", "3"])
+        with taglib_pybind.File(p) as f:
+            self.assertEqual(f.id3v2_version, 3)
+            f.save()
+            self.assertEqual(f.id3v2_version, 3)
+            f.save(4)
+            self.assertEqual(f.id3v2_version, 4)
+        self.assertEqual(ID3(p)["TIT2"].text, ["Same"])
+
+    def test_setting_the_same_mp4_item_or_ogg_field_does_not_replace_the_file(self):
+        for extension in (".m4a", ".ogg", ".opus"):
+            with self.subTest(extension=extension):
+                p = self.audio("same" + extension)
+                with taglib_pybind.File(p) as f:
+                    if extension == ".m4a":
+                        f.mp4_set("©nam", ["Same"])
+                    else:
+                        f.xiph_set("TITLE", ["Same"])
+                    f.save()
+                    original = p.stat()
+                    if extension == ".m4a":
+                        f.mp4_set("©nam", ["Same"])
+                        f.mp4_remove("gone")
+                    else:
+                        f.xiph_set("TITLE", ["Same"])
+                    f.save()
+                    self.assertTrue(os.path.samestat(original, p.stat()))
+
     @unittest.skipIf(os.name == "nt", "needs RLIMIT_FSIZE")
     def test_failed_write_raises_and_leaves_the_file_intact(self):
         p = self.audio("a.mp3", tags={"TITLE": ["Before"]})

@@ -20,8 +20,7 @@
 // A save never writes the file in place. The file is copied next to itself, TagLib (or the code here) writes the
 // copy through a stream that checks every read and write, the copy is flushed to disk, and only then is it renamed
 // over the original. A failed write raises OSError and leaves the original as it was. A save also refuses to write a
-// file that was replaced or changed since it was opened, so a second File open on the same path can't write over
-// the first one's save from its stale picture of the file.
+// stale file. Saves within this process are serialized by file identity and the destination is checked again at rename.
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -34,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -382,7 +382,7 @@ private:
 class Mp4Handlers : public MP4::ItemFactory {
 public:
   using MP4::ItemFactory::ItemHandlerType;
-  Mp4Handlers() {}
+  Mp4Handlers() = default;
   ItemHandlerType type_for(const ByteVector &name) const { return handlerTypeForName(name); }
   static const Mp4Handlers &instance() {
     static const Mp4Handlers handlers;
@@ -456,6 +456,7 @@ struct RiffLayout {
 
 struct OpenFileState {
   sys::Identity identity_;
+  bool tags_edited_ = false;  // ID3 and MP4; Vorbis comments are compared to the stored packet
   std::unique_ptr<KeepingFactory> factory_;  // outlives the TagLib file
   std::unique_ptr<CheckedStream> stream_;
   std::unique_ptr<TagLib::File> file_;
@@ -613,6 +614,7 @@ public:
       if(marked[i]) {
         state_.factory_->originals.erase(frames[i]);
         tag->removeFrame(frames[i], true);
+        state_.tags_edited_ = true;
       }
     }
   }
@@ -640,6 +642,7 @@ public:
     if(rendered.mid(frame->headerSize()) != data)
       state_.factory_->originals[frame.get()] = {data, 4};
     tag->addFrame(frame.release());
+    state_.tags_edited_ = true;
   }
 
   // ---------- MP4 ----------
@@ -663,20 +666,28 @@ public:
     check_not_gnre(key);
     // Use the concrete list/tuple operations below. Python overrides must not run while this File is locked.
     if(py::isinstance<py::list>(value) && PyList_GET_SIZE(value.ptr()) == 0) {
-      state_.mp4_->tag()->removeItem(key);
-    } else {
-      MP4::Item existing = state_.mp4_->tag()->contains(key) ? state_.mp4_->tag()->item(key) : MP4::Item();
-      state_.mp4_->tag()->setItem(key, mp4_item(name, key, value, existing));
+      remove_mp4_item(key);
+      return;
     }
-    state_.mp4_unsafe_.erase(key.to8Bit(true));
+    auto *tag = state_.mp4_->tag();
+    MP4::Item existing = tag->contains(key) ? tag->item(key) : MP4::Item();
+    MP4::Item updated = mp4_item(name, key, value, existing);
+    auto *factory = MP4::ItemFactory::instance();
+    const auto utf8_key = key.to8Bit(true);
+    const bool repaired = state_.mp4_unsafe_.count(utf8_key) != 0;
+    if(repaired || !existing.isValid() || factory->renderItem(key, existing) != factory->renderItem(key, updated)) {
+      tag->setItem(key, updated);
+      state_.mp4_unsafe_.erase(utf8_key);
+      state_.tags_edited_ = true;
+    }
   }
   void mp4_remove(const std::string &name) {
     Guard g(mutex_);
     ensure_open();
     need(state_.mp4_, "MP4");
-    check_not_gnre(to_tl(name));
-    state_.mp4_->tag()->removeItem(to_tl(name));
-    state_.mp4_unsafe_.erase(name);
+    const auto key = to_tl(name);
+    check_not_gnre(key);
+    remove_mp4_item(key);
   }
 
   static void check_not_gnre(const String &key) {
@@ -710,9 +721,10 @@ public:
 
   // Save the tags. An ID3v2 tag is saved as `id3v2_version` (3 or 4); other tags in the file are left as they are,
   // except an MP3's ID3v1 tag, whose fields are updated from the ID3v2 tag's, as other tag editors do.
-  void save(int id3v2_version) {
+  void save(std::optional<int> requested_id3v2_version) {
     Guard g(mutex_);
     ensure_open();
+    const int id3v2_version = requested_id3v2_version.value_or(4);
     if(id3v2_version != 3 && id3v2_version != 4)
       throw py::value_error("ID3v2 version 3 or 4");
     Guard save_lock(save_mutex(state_.identity_));
@@ -724,13 +736,15 @@ public:
     if(!sys::writable(real_path_))
       raise_os_error(EACCES);
 
-    // everything that can be refused is refused here, before the disk is touched
+    // Check format constraints and prepare the tag before creating the temporary copy.
     auto version = id3v2_version == 3 ? ID3v2::v3 : ID3v2::v4;
     ByteVector new_data;  // a WAV file's ID3v2 tag, a FLAC file's comment block
     if(state_.mpeg_ || state_.wav_) {
       if(state_.wav_ && state_.riff_layout_.id3_count > 1)
         throw Error("can't save " + display_ + ": the WAVE file has multiple ID3v2 chunks");
       check_id3v2_frames();
+      if(!state_.tags_edited_ && !requested_id3v2_version)
+        return;
       // read before keep_original_frames() turns typed frames into UnknownFrames, which Tag::title() etc. don't read
       Id3v1Fields v1_fields = state_.mpeg_ && state_.mpeg_->hasID3v1Tag() ? id3v1_fields() : Id3v1Fields{};
       keep_original_frames(id3v2_version);
@@ -750,7 +764,10 @@ public:
       if(state_.ogg_multiplexed_)
         throw Error("can't save " + display_ + ": its Ogg streams are multiplexed, and TagLib would write the "
                     "comment packet over the other streams' pages");
-      state_.ogg_->setPacket(1, state_.comment_prefix_ + render_comments());
+      const ByteVector packet = state_.comment_prefix_ + render_comments();
+      if(packet == state_.ogg_->packet(1))
+        return;
+      state_.ogg_->setPacket(1, packet);
     } else if(state_.flac_) {
       new_data = render_comments();
       if(new_data.size() > MAX_FLAC_BLOCK_SIZE)
@@ -758,12 +775,16 @@ public:
                     " bytes, more than a FLAC metadata block holds (16 MiB - 1)");
       if(state_.flac_has_comment_block_ ? new_data == state_.flac_comment_block_ : state_.comments_.empty())
         return;  // nothing to write
-    } else if(state_.mp4_ && !state_.mp4_unsafe_.empty()) {
-      std::string what;
-      for(const auto &[key, reason] : state_.mp4_unsafe_)
-        what += (what.empty() ? "" : "; ") + ("'" + key + "' ") + reason;
-      throw Error("saving " + display_ + " would lose MP4 data TagLib can't write back (" + what +
-                  "); set or remove those items first");
+    } else if(state_.mp4_) {
+      if(!state_.mp4_unsafe_.empty()) {
+        std::string what;
+        for(const auto &[key, reason] : state_.mp4_unsafe_)
+          what += (what.empty() ? "" : "; ") + ("'" + key + "' ") + reason;
+        throw Error("saving " + display_ + " would lose MP4 data TagLib can't write back (" + what +
+                    "); set or remove those items first");
+      }
+      if(!state_.tags_edited_)
+        return;
     }
 
     int sync_error;
@@ -1068,7 +1089,7 @@ private:
     }
     if(!changed)
       return;
-    // Everything that can throw is done; swap the frames in place, keeping their order
+    // Keep the original frames alive while substituting their raw payloads in the same order.
     state_.replaced_frames_.reserve(state_.replaced_frames_.size() + frames.size());
     state_.frames_before_save_ = frames;
     for(auto *frame : frames)
@@ -1497,6 +1518,15 @@ private:
   }
 
   // ---------- MP4 ----------
+  void remove_mp4_item(const String &key) {
+    auto *tag = state_.mp4_->tag();
+    const bool repaired = state_.mp4_unsafe_.erase(key.to8Bit(true)) != 0;
+    if(repaired || tag->contains(key)) {
+      tag->removeItem(key);
+      state_.tags_edited_ = true;
+    }
+  }
+
   template <typename T>
   void need(T *p, const std::string &what) const {
     if(!p)
@@ -1871,5 +1901,5 @@ PYBIND11_MODULE(taglib_pybind, m) {
       .def("xiph_fields", &AudioFile::xiph_fields)
       .def("xiph_set", &AudioFile::xiph_set, py::arg("name"), py::arg("values"))
       .def("xiph_remove", &AudioFile::xiph_remove, py::arg("name"))
-      .def("save", &AudioFile::save, py::arg("id3v2_version") = 4);
+      .def("save", &AudioFile::save, py::arg("id3v2_version") = py::none());
 }
