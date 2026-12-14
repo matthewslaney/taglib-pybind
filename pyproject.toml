@@ -25,7 +25,7 @@ install.components = ["taglib_pybind"]
 # A release's sdist carries TagLib's source archive, so that it builds offline (docs/releasing.md); git doesn't
 sdist.include = ["third_party/taglib-2.3.2.tar.gz"]
 
-# Wheels for PyPI, built by .github/workflows/wheels.yml: CPython 3.9 and later on Linux (glibc and musl), macOS and
+# Wheels for PyPI, built by .github/workflows/release.yml: CPython 3.9 and later on Linux (glibc and musl), macOS and
 # Windows, x86-64 and ARM64
 [tool.cibuildwheel]
 build-verbosity = 1

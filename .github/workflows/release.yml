@@ -1,13 +1,13 @@
 # Build the sdist and the wheels for PyPI and test them; publish them to PyPI when a GitHub release is published.
 # The wheels' platforms and test command are in pyproject.toml ([tool.cibuildwheel]); docs/releasing.md has the steps.
-name: wheels
+name: release
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
-    paths: [pyproject.toml, CMakeLists.txt, patches/**, ci/**, .github/workflows/wheels.yml]
+    paths: [pyproject.toml, CMakeLists.txt, patches/**, ci/**, .github/workflows/release.yml]
   release:
     types: [published]
   workflow_dispatch:
