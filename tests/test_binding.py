@@ -635,7 +635,8 @@ class TestSaveSafety(BindingCase):
         self.assertEqual(subprocess.check_output(["xattr", "-p", attr, str(p)]).strip(), b"keep me")
         self.assertIn("deny execute", subprocess.check_output(["ls", "-le", str(p)], text=True))
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "needs Linux xattr syscalls and ACL format")
+    @unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "setxattr"),
+                         "needs Linux's ACL format and a Python with os.setxattr (some musl builds lack it)")
     def test_linux_acl_and_extended_attribute_survive_save(self):
         p = self.audio("a.mp3")
         attribute = "user.taglib-pybind.test"
@@ -667,12 +668,13 @@ class TestSaveSafety(BindingCase):
         stream = Path(str(p) + ":taglib-pybind-test")
         stream.write_bytes(b"raw\0data")
         subprocess.run(["icacls", str(p), "/grant", "*S-1-1-0:(RX)"], check=True, capture_output=True)
-        before = subprocess.check_output(["icacls", str(p)])
+        before = subprocess.check_output(["icacls", str(p)], text=True, errors="replace")
         with taglib_pybind.File(p) as f:
             f.id3v2_add("TIT2", b"\x03Edited")
             f.save()
         self.assertEqual(stream.read_bytes(), b"raw\0data")
-        self.assertEqual(subprocess.check_output(["icacls", str(p)]), before)
+        self.maxDiff = None  # show both ACLs in full
+        self.assertEqual(subprocess.check_output(["icacls", str(p)], text=True, errors="replace"), before)
 
     def test_unwritable_directory_raises_and_keeps_the_file(self):
         sub = self.dir / "ro"

@@ -247,42 +247,29 @@ int TemporaryFile::copy_from(const Path &source, int, const Identity &) {
 
 bool TemporaryFile::preserve_metadata(int source_fd, const Identity &) const {
   auto source = reinterpret_cast<HANDLE>(_get_osfhandle(source_fd));
-  PSID owner = nullptr, group = nullptr;
-  PACL dacl = nullptr;
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   DWORD result = GetSecurityInfo(source, SE_FILE_OBJECT,
                                  OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                                 &owner, &group, &dacl, nullptr, &descriptor);
+                                 nullptr, nullptr, nullptr, nullptr, &descriptor);
   if(result == ERROR_NOT_SUPPORTED || result == ERROR_INVALID_FUNCTION)
     return true;  // e.g. FAT has no discretionary ACL
   if(result != ERROR_SUCCESS) {
     errno = errno_from(result);
     return false;
   }
-
-  SECURITY_DESCRIPTOR_CONTROL control;
-  DWORD revision;
-  if(!GetSecurityDescriptorControl(descriptor, &control, &revision)) {
-    result = GetLastError();
-  } else {
-    SECURITY_INFORMATION flags = DACL_SECURITY_INFORMATION;
-    flags |= control & SE_DACL_PROTECTED ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION;
-    result = SetNamedSecurityInfoW(const_cast<wchar_t *>(path_.c_str()), SE_FILE_OBJECT, flags,
-                                   nullptr, nullptr, dacl, nullptr);
-    if(result == ERROR_SUCCESS) {
-      // Setting a different owner or primary group can require privileges the process does not have.
-      if(owner)
-        SetNamedSecurityInfoW(const_cast<wchar_t *>(path_.c_str()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
-                              owner, nullptr, nullptr, nullptr);
-      if(group)
-        SetNamedSecurityInfoW(const_cast<wchar_t *>(path_.c_str()), SE_FILE_OBJECT, GROUP_SECURITY_INFORMATION,
-                              nullptr, group, nullptr, nullptr);
-    }
+  // The ACL exactly as the original has it, inherited entries and protection included, as moving the file within its
+  // volume would keep it. (SetNamedSecurityInfo would work out the inherited entries again, and can change them.)
+  const bool ok = SetFileSecurityW(path_.c_str(), DACL_SECURITY_INFORMATION, descriptor) != 0;
+  result = ok ? ERROR_SUCCESS : GetLastError();
+  if(ok) {
+    // Setting a different owner or primary group can need privileges the process doesn't have
+    SetFileSecurityW(path_.c_str(), OWNER_SECURITY_INFORMATION, descriptor);
+    SetFileSecurityW(path_.c_str(), GROUP_SECURITY_INFORMATION, descriptor);
   }
   LocalFree(descriptor);
-  if(result != ERROR_SUCCESS)
+  if(!ok)
     errno = errno_from(result);
-  return result == ERROR_SUCCESS;
+  return ok;
 }
 
 // SetFileInformationByHandle's FileRenameInfoEx (Windows 10 1709 and later), declared here as older SDK headers leave
