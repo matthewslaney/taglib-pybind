@@ -257,15 +257,14 @@ bool TemporaryFile::preserve_metadata(int source_fd, const Identity &) const {
     errno = errno_from(result);
     return false;
   }
-  // The ACL exactly as the original has it, inherited entries and protection included, as moving the file within its
-  // volume would keep it. (SetNamedSecurityInfo would work out the inherited entries again, and can change them.)
+  // The owner and primary group first, where the process may set them (a different one can need privileges it
+  // doesn't have): setting the owner, even to the same one, makes the ACL's OWNER RIGHTS entries inherit-only.
+  SetFileSecurityW(path_.c_str(), OWNER_SECURITY_INFORMATION, descriptor);
+  SetFileSecurityW(path_.c_str(), GROUP_SECURITY_INFORMATION, descriptor);
+  // Then the ACL exactly as the original has it, inherited entries and protection included, as moving the file within
+  // its volume would keep it. (SetNamedSecurityInfo would work out the inherited entries again.)
   const bool ok = SetFileSecurityW(path_.c_str(), DACL_SECURITY_INFORMATION, descriptor) != 0;
   result = ok ? ERROR_SUCCESS : GetLastError();
-  if(ok) {
-    // Setting a different owner or primary group can need privileges the process doesn't have
-    SetFileSecurityW(path_.c_str(), OWNER_SECURITY_INFORMATION, descriptor);
-    SetFileSecurityW(path_.c_str(), GROUP_SECURITY_INFORMATION, descriptor);
-  }
   LocalFree(descriptor);
   if(!ok)
     errno = errno_from(result);
