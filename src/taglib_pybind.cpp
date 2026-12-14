@@ -1006,7 +1006,8 @@ public:
     need(mp4_, "MP4");
     String key = mp4_key(name);
     check_not_gnre(key);
-    if(py::isinstance<py::list>(value) && py::len(value) == 0) {
+    // Use the concrete list/tuple operations below. Python overrides must not run while this File is locked.
+    if(py::isinstance<py::list>(value) && PyList_GET_SIZE(value.ptr()) == 0) {
       mp4_->tag()->removeItem(key);
     } else {
       MP4::Item existing = mp4_->tag()->contains(key) ? mp4_->tag()->item(key) : MP4::Item();
@@ -1900,16 +1901,26 @@ private:
     if(!item.isValid())
       return atom_name == "gnre" ? "" : "can't be read by TagLib, which would drop it";
     bool freeform = atom_name == "----";
+    if(!freeform && atom_name.find('\0') >= 0)
+      return "has a zero byte in its name, which TagLib would truncate";
     size_t data_count = 0;
+    std::vector<ByteVector> data;
     std::set<unsigned int> types;
-    for(unsigned int pos = 0; pos + 8 <= contents.size();) {
+    for(unsigned int pos = 0; contents.size() - pos >= 8;) {
       unsigned int len = contents.toUInt(pos);
       if(len < 8 || len > contents.size() - pos)
         break;
-      if(contents.mid(pos + 4, 4) == "data") {
+      ByteVector child = contents.mid(pos + 4, 4);
+      if(child == "data") {
         data_count++;
+        if(item.type() == MP4::Item::Type::StringList)
+          data.push_back(len >= 16 ? contents.mid(pos + 16, len - 16) : ByteVector());
         if(len >= 12)
           types.insert(contents.toUInt(pos + 8));
+      } else if(freeform && len >= 12 && (child == "mean" || child == "name")) {
+        ByteVector key_part = contents.mid(pos + 12, len - 12);
+        if(String(key_part, String::UTF8).data(String::UTF8) != key_part)
+          return "has a name TagLib would change";
       }
       pos += len;
     }
@@ -1921,9 +1932,18 @@ private:
     }
     size_t values = 1;
     switch(item.type()) {
-    case MP4::Item::Type::StringList:
-      values = item.toStringList().size();
+    case MP4::Item::Type::StringList: {
+      const StringList strings = item.toStringList();
+      values = strings.size();
+      if(values == data.size()) {
+        size_t i = 0;
+        for(const auto &s : strings) {
+          if(s.data(String::UTF8) != data[i++])
+            return "has text TagLib would change";
+        }
+      }
       break;
+    }
     case MP4::Item::Type::ByteVectorList:
       values = item.toByteVectorList().size();
       break;
@@ -1966,6 +1986,8 @@ private:
 
   // the key TagLib keeps an item under: a free-form "----:mean:name", or a four-character Latin-1 atom name
   static String mp4_key(const std::string &name) {
+    if(name.find('\0') != std::string::npos)
+      throw py::value_error("an MP4 item name cannot contain a zero byte");
     if(name.rfind("----", 0) == 0) {
       size_t first = name.find(':');
       size_t second = first == std::string::npos ? first : name.find(':', first + 1);
@@ -2036,7 +2058,10 @@ private:
     for(auto v : value.cast<py::list>()) {
       if(!py::isinstance<py::str>(v))
         throw py::type_error(what + " takes a list of str");
-      out.append(to_tl(v.cast<std::string>()));
+      auto text = v.cast<std::string>();
+      if(text.find('\0') != std::string::npos)
+        throw py::value_error(what + " text cannot contain a zero byte");
+      out.append(to_tl(text));
     }
     return out;
   }
@@ -2069,7 +2094,7 @@ private:
     switch(Mp4Handlers::instance().type_for(key.data(String::Latin1))) {
     case Handler::IntPair:
     case Handler::IntPairNoTrailing: {
-      if(!py::isinstance<py::tuple>(value) || py::len(value) != 2)
+      if(!py::isinstance<py::tuple>(value) || PyTuple_GET_SIZE(value.ptr()) != 2)
         throw py::type_error(what + " takes a pair of ints");
       py::tuple t = value;
       int a = static_cast<int>(checked_int(t[0], SHRT_MIN, SHRT_MAX, what));
@@ -2097,7 +2122,7 @@ private:
         throw py::type_error("covr takes a list of (format, bytes) tuples");
       MP4::CoverArtList covers;
       for(auto entry : value.cast<py::list>()) {
-        if(!py::isinstance<py::tuple>(entry) || py::len(entry) != 2)
+        if(!py::isinstance<py::tuple>(entry) || PyTuple_GET_SIZE(entry.ptr()) != 2)
           throw py::type_error("covr entries must be (format, bytes) tuples");
         py::tuple t = py::reinterpret_borrow<py::tuple>(entry);
         if(!py::isinstance<py::bytes>(t[1]))

@@ -908,6 +908,45 @@ class TestId3v2PreservationAndVersions(BindingCase):
 
 
 class TestMp4Items(BindingCase):
+    def test_text_with_nul_is_neither_accepted_nor_silently_rewritten(self):
+        p = self.audio("a.m4a")
+        tags = MP4(p)
+        tags["©nam"] = ["before\x00after"]
+        tags.save()
+        before = p.read_bytes()
+        with taglib_pybind.File(p) as f:
+            for key in ("©nam", "----:example:title"):
+                self.assertRaisesRegex(ValueError, "zero byte", f.mp4_set, key, ["before\x00after"])
+            for key in ("a\x00bc", "----:example:t\x00itle"):
+                self.assertRaisesRegex(ValueError, "zero byte", f.mp4_set, key, ["title"])
+            f.mp4_set("©alb", ["New"])
+            self.assertRaisesRegex(taglib_pybind.Error, "has text TagLib would change", f.save)
+            self.assertEqual(p.read_bytes(), before)
+            f.mp4_set("©nam", ["Fixed"])
+            f.save()
+        self.assertEqual(MP4(p)["©nam"], ["Fixed"])
+
+    def test_mp4_set_uses_builtin_operations_on_container_subclasses(self):
+        p = self.audio("a.m4a")
+        child = textwrap.dedent("""
+            import sys, taglib_pybind
+            with taglib_pybind.File(sys.argv[1]) as f:
+                class ReentrantList(list):
+                    def __len__(self):
+                        return len(f.mp4_items())
+                    def __iter__(self):
+                        return iter(f.mp4_items())
+                class ReentrantTuple(tuple):
+                    def __len__(self):
+                        return len(f.mp4_items())
+                f.mp4_set("©nam", ReentrantList(["Title"]))
+                f.mp4_set("trkn", ReentrantTuple((1, 2)))
+                f.save()
+        """)
+        subprocess.run([sys.executable, "-c", child, str(p)], check=True, timeout=10)
+        self.assertEqual(MP4(p)["©nam"], ["Title"])
+        self.assertEqual(MP4(p)["trkn"], [(1, 2)])
+
     def test_all_item_types_round_trip(self):
         p = self.audio("a.m4a")
         jpeg = b"\xff\xd8\xff\xe0fake-jpeg"
