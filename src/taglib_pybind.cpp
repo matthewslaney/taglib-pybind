@@ -37,6 +37,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -295,6 +296,16 @@ private:
   std::unique_lock<std::mutex> lock_;
 };
 
+std::mutex &save_mutex(const sys::Identity &id) {
+  // Handles opened through different spellings of the same path meet at the same lock.
+  static std::array<std::mutex, 64> locks;
+  return locks[(id.dev ^ id.ino ^ (id.ino >> 32)) % locks.size()];
+}
+
+[[noreturn]] void throw_io_error(int err) {
+  throw std::system_error(err ? err : EIO, std::generic_category());
+}
+
 struct OriginalFrame {
   ByteVector fields;
   unsigned int version;
@@ -307,7 +318,7 @@ struct Comment {
 };
 
 // TagLib's frame factory, noting the frames it would write back differently from how they were read
-class KeepingFactory : public ID3v2::FrameFactory {
+class KeepingFactory final : public ID3v2::FrameFactory {
 public:
   using ID3v2::FrameFactory::createFrame;
   mutable std::map<const ID3v2::Frame *, OriginalFrame> originals;
@@ -430,6 +441,43 @@ std::pair<bool, unsigned long long> be_integer(const ByteVector &v, bool is_sign
   return {true, v.size() >= 8 ? ~u + 1 : (1ULL << (8 * v.size())) - u};
 }
 
+struct RiffChunk {
+  ByteVector id;
+  long long offset;  // of the chunk's 8-byte header
+  unsigned int size;
+};
+struct RiffLayout {
+  unsigned int riff_size = 0;
+  size_t id3_count = 0;
+  long long append_at = 12;  // where a new chunk goes: after the last whole chunk
+  bool pad_missing = false;  // the final subchunk is odd-sized and lacks its pad byte
+  std::vector<RiffChunk> chunks;
+};
+
+struct OpenFileState {
+  sys::Identity identity_;
+  std::unique_ptr<KeepingFactory> factory_;  // outlives the TagLib file
+  std::unique_ptr<CheckedStream> stream_;
+  std::unique_ptr<TagLib::File> file_;
+  MPEG::File *mpeg_ = nullptr;
+  FLAC::File *flac_ = nullptr;
+  MP4::File *mp4_ = nullptr;
+  RIFF::WAV::File *wav_ = nullptr;
+  RiffLayout riff_layout_;
+  Ogg::File *ogg_ = nullptr;
+  // Vorbis comments: an Ogg comment packet's prefix, or none for FLAC
+  ByteVector comment_prefix_, comment_vendor_, comment_rest_;
+  std::vector<Comment> comments_;
+  ByteVector flac_comment_block_;  // as read, to tell whether a save has anything to write
+  bool flac_has_comment_block_ = false;
+  bool ogg_multiplexed_ = false;
+  int length_ms_ = -1, bitrate_ = -1;          // the first Ogg stream's, when the file has others
+  std::map<std::string, std::string> mp4_unsafe_;  // items TagLib can't write back, and why
+  // during a save: the ID3v2 tag's frames before keep_original_frames(), and those it replaced
+  std::vector<ID3v2::Frame *> frames_before_save_;
+  std::vector<std::unique_ptr<ID3v2::Frame>> replaced_frames_;
+};
+
 class AudioFile {
 public:
   // `ext` (".mp3", ...) names the format when the file's own extension doesn't, as for a file still being written
@@ -466,7 +514,7 @@ public:
 
   bool closed() {
     Guard g(mutex_);
-    return !file_;
+    return !state_.file_;
   }
 
   std::string format() {
@@ -483,29 +531,29 @@ public:
   double length() {
     Guard g(mutex_);
     ensure_open();
-    if(length_ms_ >= 0)
-      return length_ms_ / 1000.0;
-    auto *p = file_->audioProperties();
+    if(state_.length_ms_ >= 0)
+      return state_.length_ms_ / 1000.0;
+    auto *p = state_.file_->audioProperties();
     return p ? p->lengthInMilliseconds() / 1000.0 : 0.0;
   }
   int bitrate() {
     Guard g(mutex_);
     ensure_open();
-    if(bitrate_ >= 0)
-      return bitrate_;
-    auto *p = file_->audioProperties();
+    if(state_.bitrate_ >= 0)
+      return state_.bitrate_;
+    auto *p = state_.file_->audioProperties();
     return p ? p->bitrate() : 0;
   }
   int sample_rate() {
     Guard g(mutex_);
     ensure_open();
-    auto *p = file_->audioProperties();
+    auto *p = state_.file_->audioProperties();
     return p ? p->sampleRate() : 0;
   }
   int channels() {
     Guard g(mutex_);
     ensure_open();
-    auto *p = file_->audioProperties();
+    auto *p = state_.file_->audioProperties();
     return p ? p->channels() : 0;
   }
 
@@ -513,9 +561,9 @@ public:
   py::object flac_md5() {
     Guard g(mutex_);
     ensure_open();
-    if(!flac_ || !flac_->audioProperties())
+    if(!state_.flac_ || !state_.flac_->audioProperties())
       return py::none();
-    ByteVector sig = flac_->audioProperties()->signature();
+    ByteVector sig = state_.flac_->audioProperties()->signature();
     if(sig.size() != 16 || sig == ByteVector(16, '\0'))
       return py::none();
     return to_py(sig);
@@ -541,7 +589,7 @@ public:
     Guard g(mutex_);
     ensure_open();
     py::list out;
-    if(!mpeg_ && !wav_)
+    if(!state_.mpeg_ && !state_.wav_)
       return out;
     for(auto *frame : id3()->frameList())
       out.append(describe(frame));
@@ -563,7 +611,7 @@ public:
     }
     for(size_t i = 0; i < frames.size(); i++) {
       if(marked[i]) {
-        factory_.originals.erase(frames[i]);
+        state_.factory_->originals.erase(frames[i]);
         tag->removeFrame(frames[i], true);
       }
     }
@@ -590,7 +638,7 @@ public:
     // TagLib parses some fields short (a comment's text ends at its first zero byte); keep the bytes as given
     ByteVector rendered = frame->render();
     if(rendered.mid(frame->headerSize()) != data)
-      factory_.originals[frame.get()] = {data, 4};
+      state_.factory_->originals[frame.get()] = {data, 4};
     tag->addFrame(frame.release());
   }
 
@@ -599,9 +647,9 @@ public:
     Guard g(mutex_);
     ensure_open();
     py::dict out;
-    if(!mp4_)
+    if(!state_.mp4_)
       return out;
-    for(const auto &[key, item] : mp4_->tag()->itemMap())
+    for(const auto &[key, item] : state_.mp4_->tag()->itemMap())
       out[to_py(key)] = mp4_value(item);
     return out;
   }
@@ -610,25 +658,25 @@ public:
   void mp4_set(const std::string &name, const py::object &value) {
     Guard g(mutex_);
     ensure_open();
-    need(mp4_, "MP4");
+    need(state_.mp4_, "MP4");
     String key = mp4_key(name);
     check_not_gnre(key);
     // Use the concrete list/tuple operations below. Python overrides must not run while this File is locked.
     if(py::isinstance<py::list>(value) && PyList_GET_SIZE(value.ptr()) == 0) {
-      mp4_->tag()->removeItem(key);
+      state_.mp4_->tag()->removeItem(key);
     } else {
-      MP4::Item existing = mp4_->tag()->contains(key) ? mp4_->tag()->item(key) : MP4::Item();
-      mp4_->tag()->setItem(key, mp4_item(name, key, value, existing));
+      MP4::Item existing = state_.mp4_->tag()->contains(key) ? state_.mp4_->tag()->item(key) : MP4::Item();
+      state_.mp4_->tag()->setItem(key, mp4_item(name, key, value, existing));
     }
-    mp4_unsafe_.erase(key.to8Bit(true));
+    state_.mp4_unsafe_.erase(key.to8Bit(true));
   }
   void mp4_remove(const std::string &name) {
     Guard g(mutex_);
     ensure_open();
-    need(mp4_, "MP4");
+    need(state_.mp4_, "MP4");
     check_not_gnre(to_tl(name));
-    mp4_->tag()->removeItem(to_tl(name));
-    mp4_unsafe_.erase(name);
+    state_.mp4_->tag()->removeItem(to_tl(name));
+    state_.mp4_unsafe_.erase(name);
   }
 
   static void check_not_gnre(const String &key) {
@@ -642,7 +690,7 @@ public:
     Guard g(mutex_);
     ensure_open();
     py::list out;
-    for(const auto &c : comments_)
+    for(const auto &c : state_.comments_)
       out.append(py::make_tuple(decode(c.key), decode(c.value)));
     return out;
   }
@@ -652,7 +700,7 @@ public:
     Guard g(mutex_);
     remove_comments(name);
     for(const auto &v : values)
-      comments_.push_back({ByteVector(name.data(), static_cast<unsigned int>(name.size())), to_tl_bytes(v), true});
+      state_.comments_.push_back({ByteVector(name.data(), static_cast<unsigned int>(name.size())), to_tl_bytes(v), true});
   }
 
   void xiph_remove(const std::string &name) {
@@ -667,151 +715,158 @@ public:
     ensure_open();
     if(id3v2_version != 3 && id3v2_version != 4)
       throw py::value_error("ID3v2 version 3 or 4");
-    if(read_only_)
+    Guard save_lock(save_mutex(state_.identity_));
+    try {
+      check_unchanged(state_);
+    } catch(const std::system_error &error) {
+      raise_os_error(error.code().value());
+    }
+    if(!sys::writable(real_path_))
       raise_os_error(EACCES);
-    check_unchanged();
 
     // everything that can be refused is refused here, before the disk is touched
     auto version = id3v2_version == 3 ? ID3v2::v3 : ID3v2::v4;
     ByteVector new_data;  // a WAV file's ID3v2 tag, a FLAC file's comment block
-    if(mpeg_ || wav_) {
-      if(wav_ && riff_layout_.id3_count > 1)
+    if(state_.mpeg_ || state_.wav_) {
+      if(state_.wav_ && state_.riff_layout_.id3_count > 1)
         throw Error("can't save " + display_ + ": the WAVE file has multiple ID3v2 chunks");
       check_id3v2_frames();
       // read before keep_original_frames() turns typed frames into UnknownFrames, which Tag::title() etc. don't read
-      Id3v1Fields v1_fields = mpeg_ && mpeg_->hasID3v1Tag() ? id3v1_fields() : Id3v1Fields{};
+      Id3v1Fields v1_fields = state_.mpeg_ && state_.mpeg_->hasID3v1Tag() ? id3v1_fields() : Id3v1Fields{};
       keep_original_frames(id3v2_version);
       try {
         // rendered here to check its size; TagLib renders an MP3's tag again as it saves it
         ByteVector rendered = id3(true)->isEmpty() ? ByteVector() : id3(true)->render(version);
         check_id3v2_size(rendered);
-        if(wav_)
+        if(state_.wav_)
           new_data = rendered;
       } catch(...) {
         restore_frames();
         throw;
       }
-      if(mpeg_ && mpeg_->hasID3v1Tag())
+      if(state_.mpeg_ && state_.mpeg_->hasID3v1Tag())
         update_id3v1(v1_fields);
-    } else if(ogg_) {
-      if(ogg_multiplexed_)
+    } else if(state_.ogg_) {
+      if(state_.ogg_multiplexed_)
         throw Error("can't save " + display_ + ": its Ogg streams are multiplexed, and TagLib would write the "
                     "comment packet over the other streams' pages");
-      ogg_->setPacket(1, comment_prefix_ + render_comments());
-    } else if(flac_) {
+      state_.ogg_->setPacket(1, state_.comment_prefix_ + render_comments());
+    } else if(state_.flac_) {
       new_data = render_comments();
       if(new_data.size() > MAX_FLAC_BLOCK_SIZE)
         throw Error("the Vorbis comments would take " + std::to_string(new_data.size()) +
                     " bytes, more than a FLAC metadata block holds (16 MiB - 1)");
-      if(flac_has_comment_block_ ? new_data == flac_comment_block_ : comments_.empty())
+      if(state_.flac_has_comment_block_ ? new_data == state_.flac_comment_block_ : state_.comments_.empty())
         return;  // nothing to write
-    } else if(mp4_ && !mp4_unsafe_.empty()) {
+    } else if(state_.mp4_ && !state_.mp4_unsafe_.empty()) {
       std::string what;
-      for(const auto &[key, reason] : mp4_unsafe_)
+      for(const auto &[key, reason] : state_.mp4_unsafe_)
         what += (what.empty() ? "" : "; ") + ("'" + key + "' ") + reason;
       throw Error("saving " + display_ + " would lose MP4 data TagLib can't write back (" + what +
                   "); set or remove those items first");
     }
 
-    Failure failure;
-    {
+    int sync_error;
+    try {
       py::gil_scoped_release release;
-      failure = write_copy_and_replace(version, new_data);
+      sync_error = write_copy_and_replace(version, new_data);
+    } catch(const std::system_error &error) {
+      reload_after_failed_write();
+      raise_os_error(error.code().value());
+    } catch(...) {
+      reload_after_failed_write();
+      throw;
     }
-    if(failure.err || !failure.message.empty()) {
-      try {
-        open();  // the in-memory tags may be half-saved; read the file as it still is
-      } catch(py::error_already_set &) {
-      } catch(std::exception &) {
-      }
-      if(failure.err)
-        raise_os_error(failure.err);
-      throw Error(failure.message);
-    }
-    open();
+    if(sync_error)
+      raise_os_error(sync_error, "changes were saved, but the containing directory could not be synced");
   }
 
 private:
-  struct Failure {
-    int err = 0;          // an I/O error: OSError
-    std::string message;  // anything else: Error
-  };
-
   // ---------- opening ----------
-  // (re)read the file: after saving too, so in-memory state matches disk
   void open() {
-    close_handles();
-    int fd = sys::open_read(real_path_);
-    if(fd < 0)
-      raise_os_error(errno);
-    sys::Identity id;
-    if(!sys::identity(fd, id)) {
-      int e = errno;
-      sys::close_fd(fd);
-      raise_os_error(e);
-    }
-    if(id.is_dir()) {
-      sys::close_fd(fd);
-      raise_os_error(EISDIR);
-    }
-    if(!id.is_regular()) {
-      sys::close_fd(fd);
-      throw Error("not a regular file: " + display_);
-    }
-    identity_ = id;
-    read_only_ = !sys::writable(real_path_);
-    stream_ = std::make_unique<CheckedStream>(fd, real_path_);
     try {
+      read_file(real_path_);
+    } catch(const std::system_error &error) {
+      raise_os_error(error.code().value());
+    }
+    read_only_ = !sys::writable(real_path_);
+  }
+
+  void reload_after_failed_write() {
+    try {
+      open();
+    } catch(const std::exception &) {
+      // read_file closed the handles. Preserve the failure from the original save.
+    }
+  }
+
+  void read_file(const sys::Path &path) {
+    close_handles();
+    sys::Descriptor fd(sys::open_read(path));
+    if(fd.get() < 0)
+      throw_io_error(errno);
+    sys::Identity id;
+    if(!sys::identity(fd.get(), id))
+      throw_io_error(errno);
+    if(id.is_dir())
+      throw_io_error(EISDIR);
+    if(!id.is_regular())
+      throw Error("not a regular file: " + display_);
+    state_.identity_ = id;
+    state_.stream_ = std::make_unique<CheckedStream>(fd.get(), real_path_);
+    fd.release();
+    try {
+      state_.factory_ = std::make_unique<KeepingFactory>();
       if(ext_ == ".mp3" || ext_ == ".aac") {
-        mpeg_ = new MPEG::File(stream_.get(), true, AudioProperties::Accurate, &factory_);
-        file_.reset(mpeg_);
+        state_.mpeg_ = new MPEG::File(state_.stream_.get(), true, AudioProperties::Accurate, state_.factory_.get());
+        state_.file_.reset(state_.mpeg_);
         format_ = ext_ == ".mp3" ? "MP3" : "AAC";
       } else if(ext_ == ".flac") {
-        flac_ = new FLAC::File(stream_.get(), true, AudioProperties::Accurate);
-        file_.reset(flac_);
+        state_.flac_ = new FLAC::File(state_.stream_.get(), true, AudioProperties::Accurate);
+        state_.file_.reset(state_.flac_);
         format_ = "FLAC";
       } else if(ext_ == ".ogg") {
-        ogg_ = new Ogg::Vorbis::File(stream_.get(), true, AudioProperties::Accurate);
-        file_.reset(ogg_);
-        comment_prefix_ = ByteVector("\x03vorbis", 7);
+        state_.ogg_ = new Ogg::Vorbis::File(state_.stream_.get(), true, AudioProperties::Accurate);
+        state_.file_.reset(state_.ogg_);
+        state_.comment_prefix_ = ByteVector("\x03vorbis", 7);
         format_ = "OggVorbis";
       } else if(ext_ == ".opus") {
-        ogg_ = new Ogg::Opus::File(stream_.get(), true, AudioProperties::Accurate);
-        file_.reset(ogg_);
-        comment_prefix_ = ByteVector("OpusTags", 8);
+        state_.ogg_ = new Ogg::Opus::File(state_.stream_.get(), true, AudioProperties::Accurate);
+        state_.file_.reset(state_.ogg_);
+        state_.comment_prefix_ = ByteVector("OpusTags", 8);
         format_ = "OggOpus";
       } else if(ext_ == ".m4a" || ext_ == ".mp4") {
-        mp4_ = new MP4::File(stream_.get(), true, AudioProperties::Accurate);
-        file_.reset(mp4_);
+        state_.mp4_ = new MP4::File(state_.stream_.get(), true, AudioProperties::Accurate);
+        state_.file_.reset(state_.mp4_);
         format_ = "MP4";
       } else if(ext_ == ".wav") {
         format_ = "WAVE";
-        riff_layout_ = scan_riff(*stream_);
+        state_.riff_layout_ = scan_riff(*state_.stream_);
         // The RIFF container may be followed by unrelated bytes. Give TagLib the same extent as the writer.
-        stream_->set_read_limit(8LL + riff_layout_.riff_size);
-        stream_->seek(0);
-        wav_ = new RIFF::WAV::File(stream_.get(), true, AudioProperties::Accurate, &factory_);
-        file_.reset(wav_);
-        stream_->set_read_limit(-1);
+        state_.stream_->set_read_limit(8LL + state_.riff_layout_.riff_size);
+        state_.stream_->seek(0);
+        state_.wav_ = new RIFF::WAV::File(state_.stream_.get(), true, AudioProperties::Accurate, state_.factory_.get());
+        state_.file_.reset(state_.wav_);
+        state_.stream_->set_read_limit(-1);
       } else {
         throw Error("not an audio format taglib_pybind reads: " + display_);
       }
-      if(!file_->isValid())
+      if(!state_.file_->isValid())
         throw Error("not a valid " + format_ + " file: " + display_);
-      if(mpeg_ && mpeg_->firstFrameOffset() < 0)  // TagLib takes any file as MPEG; one without a frame isn't audio
+      if(state_.mpeg_ && state_.mpeg_->firstFrameOffset() < 0)  // TagLib takes any file as MPEG; one without a frame isn't audio
         throw Error("no " + format_ + " audio in " + display_);
-      if(wav_)
+      if(state_.wav_)
         check_wav_audio();
-      if(flac_)
+      if(state_.flac_)
         read_flac_comments();
-      if(ogg_) {
-        parse_comments(ogg_->packet(1), comment_prefix_, "the comment packet");
+      if(state_.ogg_) {
+        parse_comments(state_.ogg_->packet(1), state_.comment_prefix_, "the comment packet");
         scan_ogg_streams();
       }
-      if(mp4_)
+      if(state_.mp4_)
         scan_mp4_items();
-      if(stream_->error())
-        raise_os_error(stream_->error());
+      if(state_.stream_->error())
+        throw_io_error(state_.stream_->error());
     } catch(...) {
       close_handles();
       throw;
@@ -819,138 +874,106 @@ private:
   }
 
   void close_handles() {
-    comments_.clear();
-    comment_prefix_.clear();
-    comment_vendor_.clear();
-    comment_rest_.clear();
-    flac_comment_block_.clear();
-    flac_has_comment_block_ = false;
-    ogg_multiplexed_ = false;
-    length_ms_ = -1;
-    bitrate_ = -1;
-    mp4_unsafe_.clear();
-    riff_layout_ = {};
-    factory_.originals.clear();
-    frames_before_save_.clear();
-    replaced_frames_.clear();
-    mpeg_ = nullptr;
-    flac_ = nullptr;
-    mp4_ = nullptr;
-    wav_ = nullptr;
-    ogg_ = nullptr;
-    file_.reset();
-    stream_.reset();
+    std::exchange(state_, OpenFileState{});
   }
 
   void ensure_open() const {
-    if(!file_)
+    if(!state_.file_)
       throw py::value_error("I/O operation on closed file");
   }
 
-  [[noreturn]] void raise_os_error(int err) const {
-    errno = err;
-    PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, py_path_.ptr());
+  [[noreturn]] void raise_os_error(int err, const char *message = nullptr) const {
+    if(message) {
+      py::object error = py::reinterpret_steal<py::object>(
+          PyObject_CallFunction(PyExc_OSError, "isO", err, message, py_path_.ptr()));
+      if(error)
+        PyErr_SetObject(reinterpret_cast<PyObject *>(Py_TYPE(error.ptr())), error.ptr());
+    } else {
+      errno = err;
+      PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, py_path_.ptr());
+    }
     throw py::error_already_set();
   }
 
   // the file on disk is still the one this File read, as it read it
-  void check_unchanged() {
+  void check_unchanged(const OpenFileState &opened) const {
     sys::Identity now, at_path;
-    if(!sys::identity(stream_->original_fd(), now))
-      raise_os_error(errno);
+    if(!sys::identity(opened.stream_->original_fd(), now))
+      throw_io_error(errno);
     if(!sys::path_identity(real_path_, at_path)) {
       if(errno == ENOENT)
         throw Error(display_ + " was moved or deleted after it was opened");
-      raise_os_error(errno);
+      throw_io_error(errno);
     }
     if(!at_path.same_file(now))
       throw Error(display_ + " was replaced after it was opened; open it again to save it");
-    if(!now.same_content(identity_))
+    if(!now.same_content(opened.identity_) || !at_path.same_content(now) ||
+       now.mode != opened.identity_.mode || now.uid != opened.identity_.uid || now.gid != opened.identity_.gid)
       throw Error(display_ + " was changed after it was opened; open it again to save it");
   }
 
   // ---------- saving ----------
-  // Copy the file next to itself, write the copy, flush it and rename it over the file. Runs without the GIL.
-  Failure write_copy_and_replace(ID3v2::Version version, const ByteVector &new_data) {
-    Failure f;
-    sys::Path tmp;
-    int tmp_fd = sys::make_temp(real_path_, tmp);
-    if(tmp_fd < 0) {
-      f.err = errno ? errno : EIO;
-      return f;
-    }
-    auto discard = [&](int err) {
-      if(tmp_fd >= 0)
-        sys::close_fd(tmp_fd);
-      sys::remove_file(tmp);
-      f.err = err ? err : EIO;
-      return f;
-    };
-    if(int e = sys::copy_file(stream_->original_fd(), tmp_fd, identity_.size))
-      return discard(e);
+  // The replacement is parsed before rename. Once committed, the File already holds its new state.
+  // The only post-commit error is a directory sync failure. Runs without the GIL.
+  int write_copy_and_replace(ID3v2::Version version, const ByteVector &new_data) {
+    const auto directory = sys::parent_directory(real_path_);
+    sys::TemporaryFile temp(real_path_);
+    if(temp.fd() < 0)
+      throw_io_error(errno);
+    if(int error = sys::copy_file(state_.stream_->original_fd(), temp.fd(), state_.identity_.size))
+      throw_io_error(error);
 
-    stream_->redirect(tmp_fd);
-    bool ok = true;
-    try {
-      if(mpeg_) {
-        int tags = MPEG::File::ID3v2 | (mpeg_->hasID3v1Tag() ? MPEG::File::ID3v1 : 0);
-        ok = mpeg_->save(tags, TagLib::File::StripNone, version, TagLib::File::DoNotDuplicate);
-      } else if(wav_) {
-        write_wav_id3v2(new_data);
-      } else if(ogg_) {
-        ok = ogg_->Ogg::File::save();  // the Ogg layer's own save, which writes the packet as set
-      } else if(flac_) {
-        write_flac_comments(new_data);
-      } else {
-        ok = file_->save();
-      }
-    } catch(const std::exception &e) {
-      f.message = e.what();
+    state_.stream_->redirect(temp.fd());
+    bool saved = true;
+    if(state_.mpeg_) {
+      int tags = MPEG::File::ID3v2 | (state_.mpeg_->hasID3v1Tag() ? MPEG::File::ID3v1 : 0);
+      saved = state_.mpeg_->save(tags, TagLib::File::StripNone, version, TagLib::File::DoNotDuplicate);
+    } else if(state_.wav_) {
+      write_wav_id3v2(new_data);
+    } else if(state_.ogg_) {
+      saved = state_.ogg_->Ogg::File::save();  // write the original comment packet with the requested changes
+    } else if(state_.flac_) {
+      write_flac_comments(new_data);
+    } else {
+      saved = state_.file_->save();
     }
-    if(stream_->error())
-      return discard(stream_->error());
-    if(!f.message.empty() || !ok) {
-      if(f.message.empty())
-        f.message = "TagLib couldn't save " + display_;
-      sys::close_fd(tmp_fd);
-      sys::remove_file(tmp);
-      return f;
-    }
-    if(!sys::copy_metadata(tmp_fd, identity_) || !sys::sync_fd(tmp_fd))
-      return discard(errno);
-    int closed = sys::close_fd(tmp_fd);
-    tmp_fd = -1;
-    if(closed != 0)
-      return discard(errno);
+    if(state_.stream_->error())
+      throw_io_error(state_.stream_->error());
+    if(!saved)
+      throw Error("TagLib couldn't save " + display_);
 
-    // let go of the original first: Windows can't replace a file that is open
-    mpeg_ = nullptr;
-    flac_ = nullptr;
-    mp4_ = nullptr;
-    wav_ = nullptr;
-    ogg_ = nullptr;
-    file_.reset();
-    stream_.reset();
-    if(!sys::replace(tmp, real_path_))
-      return discard(errno);
-    sys::sync_dir(real_path_);
-    return f;
+    if(!sys::copy_metadata(temp.fd(), state_.identity_) || !sys::sync_fd(temp.fd()) || temp.close() != 0)
+      throw_io_error(errno);
+
+    auto previous = std::exchange(state_, OpenFileState{});
+    read_file(temp.path());
+    check_unchanged(previous);
+    if(!sys::writable(real_path_))
+      throw_io_error(EACCES);
+    // The legacy Windows rename requires our own handle to the destination to be closed.
+    previous.stream_->close_original();
+    if(!temp.commit(real_path_, previous.identity_)) {
+      if(errno == EBUSY || errno == ENOENT)
+        throw Error(display_ + " was changed or moved before it could be replaced");
+      throw_io_error(errno);
+    }
+    return sys::sync_dir(directory);
   }
 
   // ---------- ID3 ----------
   bool has_id3v2_tag() const {
-    if(mpeg_)
-      return mpeg_->hasID3v2Tag();
-    if(wav_)
-      return wav_->hasID3v2Tag();
+    if(state_.mpeg_)
+      return state_.mpeg_->hasID3v2Tag();
+    if(state_.wav_)
+      return state_.wav_->hasID3v2Tag();
     return false;
   }
 
   ID3v2::Tag *id3(bool create = false) const {
-    if(mpeg_)
-      return mpeg_->ID3v2Tag(create);
-    if(wav_)
-      return wav_->ID3v2Tag();
+    if(state_.mpeg_)
+      return state_.mpeg_->ID3v2Tag(create);
+    if(state_.wav_)
+      return state_.wav_->ID3v2Tag();
     throw Error(format_ + " files have no ID3v2 tag here");
   }
 
@@ -966,7 +989,7 @@ private:
 
   // Fields the ID3v2 tag has go to the ID3v1 tag; fields it lacks are left as the ID3v1 tag has them
   void update_id3v1(const Id3v1Fields &v2) {
-    ID3v1::Tag *v1 = mpeg_->ID3v1Tag(true);
+    ID3v1::Tag *v1 = state_.mpeg_->ID3v1Tag(true);
     if(!v1)
       return;
     if(!v2.title.isEmpty())
@@ -1018,9 +1041,9 @@ private:
       ByteVector fid = frame->frameID();
       auto *unknown = dynamic_cast<ID3v2::UnknownFrame *>(frame);
       bool retired = target_version == 3 && unknown && matches_id(fid, RETIRED_IN_V24);
-      auto kept = factory_.originals.find(frame);
+      auto kept = state_.factory_->originals.find(frame);
 
-      if(kept != factory_.originals.end()) {
+      if(kept != state_.factory_->originals.end()) {
         const OriginalFrame &orig = kept->second;
         if(orig.fields.isEmpty()) {
           // a grouped frame with no fields: TagLib leaves an empty frame out (a typed one would gain a byte)
@@ -1045,14 +1068,14 @@ private:
     if(!changed)
       return;
     // Everything that can throw is done; swap the frames in place, keeping their order
-    replaced_frames_.reserve(replaced_frames_.size() + frames.size());
-    frames_before_save_ = frames;
+    state_.replaced_frames_.reserve(state_.replaced_frames_.size() + frames.size());
+    state_.frames_before_save_ = frames;
     for(auto *frame : frames)
       tag->removeFrame(frame, false);
     for(size_t i = 0; i < frames.size(); i++) {
       if(replacements[i]) {
         tag->addFrame(replacements[i].release());
-        replaced_frames_.emplace_back(frames[i]);
+        state_.replaced_frames_.emplace_back(frames[i]);
       } else {
         tag->addFrame(frames[i]);
       }
@@ -1061,38 +1084,25 @@ private:
 
   // undo keep_original_frames()
   void restore_frames() {
-    if(frames_before_save_.empty())
+    if(state_.frames_before_save_.empty())
       return;
     ID3v2::Tag *tag = id3(true);
     std::vector<ID3v2::Frame *> now(tag->frameList().begin(), tag->frameList().end());
     for(auto *frame : now)
       tag->removeFrame(frame, false);
     for(auto *frame : now) {
-      if(std::find(frames_before_save_.begin(), frames_before_save_.end(), frame) == frames_before_save_.end())
+      if(std::find(state_.frames_before_save_.begin(), state_.frames_before_save_.end(), frame) == state_.frames_before_save_.end())
         delete frame;  // a replacement
     }
-    for(auto &frame : replaced_frames_)
+    for(auto &frame : state_.replaced_frames_)
       frame.release();  // back in the tag, which owns it again
-    for(auto *frame : frames_before_save_)
+    for(auto *frame : state_.frames_before_save_)
       tag->addFrame(frame);
-    replaced_frames_.clear();
-    frames_before_save_.clear();
+    state_.replaced_frames_.clear();
+    state_.frames_before_save_.clear();
   }
 
   // ---------- WAV ----------
-  struct RiffChunk {
-    ByteVector id;
-    long long offset;  // of the chunk's 8-byte header
-    unsigned int size;
-  };
-  struct RiffLayout {
-    unsigned int riff_size = 0;
-    size_t id3_count = 0;
-    long long append_at = 12;  // where a new chunk goes: after the last whole chunk
-    bool pad_missing = false;  // the final subchunk is odd-sized and lacks its pad byte
-    std::vector<RiffChunk> chunks;
-  };
-
   RiffLayout scan_riff(IOStream &s) const {
     RiffLayout l;
     s.seek(0);
@@ -1139,17 +1149,17 @@ private:
 
   void check_wav_audio() {
     auto has = [&](const char *id) {
-      return std::any_of(riff_layout_.chunks.begin(), riff_layout_.chunks.end(),
+      return std::any_of(state_.riff_layout_.chunks.begin(), state_.riff_layout_.chunks.end(),
                          [&](const RiffChunk &c) { return c.id == id; });
     };
-    auto *p = wav_->audioProperties();
+    auto *p = state_.wav_->audioProperties();
     if(!has("fmt ") || !has("data") || !p || p->channels() == 0 || p->sampleRate() == 0)
       throw Error("no WAVE audio in " + display_);
   }
 
   // replace the file's first ID3 chunk with `tag` (removed when empty), or add one at the end
   void write_wav_id3v2(const ByteVector &tag) {
-    const auto &l = riff_layout_;
+    const auto &l = state_.riff_layout_;
     auto existing = std::find_if(l.chunks.begin(), l.chunks.end(),
                                  [](const RiffChunk &c) { return c.id == "ID3 " || c.id == "id3 "; });
     auto chunk_bytes = [&](const ByteVector &id) {
@@ -1163,11 +1173,11 @@ private:
       ByteVector chunk = tag.isEmpty() ? ByteVector() : chunk_bytes(existing->id);
       long long old_len = 8LL + existing->size + (existing->size & 1);
       old_len = std::min<long long>(old_len, l.append_at - existing->offset);
-      stream_->insert(chunk, existing->offset, static_cast<size_t>(old_len));
+      state_.stream_->insert(chunk, existing->offset, static_cast<size_t>(old_len));
       delta = static_cast<long long>(chunk.size()) - old_len;
     } else if(!tag.isEmpty()) {
       ByteVector chunk = (l.pad_missing ? ByteVector(1, '\0') : ByteVector()) + chunk_bytes("ID3 ");
-      stream_->insert(chunk, l.append_at, 0);
+      state_.stream_->insert(chunk, l.append_at, 0);
       delta = chunk.size();
     } else {
       return;
@@ -1175,8 +1185,8 @@ private:
     long long riff_size = static_cast<long long>(l.riff_size) + delta;
     if(riff_size < 4 || riff_size > static_cast<long long>(UINT_MAX))
       throw Error("the WAVE file would be larger than a RIFF file can be");
-    stream_->seek(4);
-    stream_->writeBlock(ByteVector::fromUInt(static_cast<unsigned int>(riff_size), false));
+    state_.stream_->seek(4);
+    state_.stream_->writeBlock(ByteVector::fromUInt(static_cast<unsigned int>(riff_size), false));
   }
 
   // ---------- FLAC ----------
@@ -1192,7 +1202,7 @@ private:
   };
 
   FlacLayout scan_flac() {
-    IOStream &s = *stream_;
+    IOStream &s = *state_.stream_;
     long long file_len = s.length();
     long long pos = 0;
     while(true) {  // ID3v2 tags some apps put first
@@ -1204,7 +1214,7 @@ private:
     }
     s.seek(pos);
     if(s.readBlock(4) != "fLaC") {
-      pos = file_->find("fLaC", pos);
+      pos = state_.file_->find("fLaC", pos);
       if(pos < 0)
         throw Error("no FLAC metadata in " + display_);
     }
@@ -1234,10 +1244,10 @@ private:
     FlacLayout l = scan_flac();
     for(const auto &b : l.blocks) {
       if(b.type == 4) {
-        stream_->seek(b.offset + 4);
-        flac_comment_block_ = stream_->readBlock(b.length);
-        flac_has_comment_block_ = true;
-        parse_comments(flac_comment_block_, ByteVector(), "the comment block");
+        state_.stream_->seek(b.offset + 4);
+        state_.flac_comment_block_ = state_.stream_->readBlock(b.length);
+        state_.flac_has_comment_block_ = true;
+        parse_comments(state_.flac_comment_block_, ByteVector(), "the comment block");
         return;
       }
     }
@@ -1264,8 +1274,8 @@ private:
         placed = true;
         continue;
       }
-      stream_->seek(b.offset + 4);
-      blocks.emplace_back(b.type, stream_->readBlock(b.length));
+      state_.stream_->seek(b.offset + 4);
+      blocks.emplace_back(b.type, state_.stream_->readBlock(b.length));
       if(b.type == 0 && !had_comments && !placed) {
         blocks.emplace_back(4, comments);
         placed = true;
@@ -1290,23 +1300,23 @@ private:
     ByteVector out;
     for(size_t i = 0; i < blocks.size(); i++)
       out.append(flac_block(blocks[i].first, blocks[i].second, i + 1 == blocks.size()));
-    stream_->insert(out, l.start, static_cast<size_t>(old_size));
+    state_.stream_->insert(out, l.start, static_cast<size_t>(old_size));
   }
 
   // ---------- Vorbis comments ----------
   void remove_comments(const std::string &name) {
     ensure_open();
-    if(!ogg_ && !flac_)
+    if(!state_.ogg_ && !state_.flac_)
       throw Error(format_ + " files have no Vorbis comments");
     if(!valid_name(name))
       throw py::value_error("a Vorbis comment name is 1 or more ASCII 0x20..0x7D characters without '=': " + name);
     ByteVector upper = upper_ascii(ByteVector(name.data(), static_cast<unsigned int>(name.size())));
     std::vector<Comment> kept;
-    kept.reserve(comments_.size());
-    for(auto &c : comments_)
+    kept.reserve(state_.comments_.size());
+    for(auto &c : state_.comments_)
       if(!c.has_equals || upper_ascii(c.key) != upper)
         kept.push_back(std::move(c));
-    comments_.swap(kept);
+    state_.comments_.swap(kept);
   }
 
   static bool valid_name(const std::string &name) {
@@ -1344,26 +1354,26 @@ private:
       at += n;
       return out;
     };
-    comment_vendor_ = take(take(4).toUInt(false));
+    state_.comment_vendor_ = take(take(4).toUInt(false));
     unsigned int count = take(4).toUInt(false);
     if(count > (packet.size() - at) / 4)
       throw Error(what + " is cut short: " + display_);
-    comments_.reserve(count);
+    state_.comments_.reserve(count);
     for(unsigned int i = 0; i < count; i++) {
       ByteVector entry = take(take(4).toUInt(false));
       int eq = entry.find('=');
       if(eq < 0)
-        comments_.push_back({entry, ByteVector(), false});  // not a comment: kept verbatim without '='
+        state_.comments_.push_back({entry, ByteVector(), false});  // not a comment: kept verbatim without '='
       else
-        comments_.push_back({entry.mid(0, eq), entry.mid(eq + 1), true});
+        state_.comments_.push_back({entry.mid(0, eq), entry.mid(eq + 1), true});
     }
-    comment_rest_ = packet.mid(at);
+    state_.comment_rest_ = packet.mid(at);
   }
 
   ByteVector render_comments() const {
-    ByteVector v = ByteVector::fromUInt(comment_vendor_.size(), false) + comment_vendor_;
-    v.append(ByteVector::fromUInt(static_cast<unsigned int>(comments_.size()), false));
-    for(const auto &c : comments_) {
+    ByteVector v = ByteVector::fromUInt(state_.comment_vendor_.size(), false) + state_.comment_vendor_;
+    v.append(ByteVector::fromUInt(static_cast<unsigned int>(state_.comments_.size()), false));
+    for(const auto &c : state_.comments_) {
       ByteVector entry = c.key;
       if(c.has_equals) {
         entry.append('=');
@@ -1372,7 +1382,7 @@ private:
       v.append(ByteVector::fromUInt(entry.size(), false));
       v.append(entry);
     }
-    v.append(comment_rest_);
+    v.append(state_.comment_rest_);
     return v;
   }
 
@@ -1383,9 +1393,9 @@ private:
   // length from the first and last pages of the file, which may be another stream's. Here the length is the tagged
   // stream's.
   void scan_ogg_streams() {
-    IOStream &s = *stream_;
+    IOStream &s = *state_.stream_;
     long long file_len = s.length();
-    long long start = file_->find("OggS");
+    long long start = state_.file_->find("OggS");
     if(start < 0)
       return;
     const ByteVector magic = format_ == "OggOpus" ? ByteVector("OpusHead", 8) : ByteVector("\x01vorbis", 7);
@@ -1434,7 +1444,7 @@ private:
       return;
     // One stream at the start, which the file's last page belongs to: no other stream follows it, as the last page
     // of a chained file is another stream's. TagLib's figures stand, and the rest of the file needn't be read.
-    const Ogg::PageHeader *last = ogg_->lastPageHeader();
+    const Ogg::PageHeader *last = state_.ogg_->lastPageHeader();
     if(streams == 1 && last && last->streamSerialNumber() == serial)
       return;
 
@@ -1453,21 +1463,21 @@ private:
       } else if(page.serial != serial) {
         others = true;
         if(started && !ended)
-          ogg_multiplexed_ = true;
+          state_.ogg_multiplexed_ = true;
       }
     }
     if(!others)
       return;  // TagLib's figures are the only stream's
-    auto *props = file_->audioProperties();
+    auto *props = state_.file_->audioProperties();
     int rate = props ? props->sampleRate() : 0;
-    length_ms_ = 0;
-    bitrate_ = 0;
+    state_.length_ms_ = 0;
+    state_.bitrate_ = 0;
     if(first_granule < 0 || last_granule < 0)
       return;
     long long frames = last_granule - first_granule;
     unsigned int header_packets = 3;
     if(format_ == "OggOpus") {
-      ByteVector head = ogg_->packet(0);
+      ByteVector head = state_.ogg_->packet(0);
       frames -= head.size() >= 12 ? head.toUShort(10, false) : 0;
       rate = 48000;
       header_packets = 2;
@@ -1477,12 +1487,12 @@ private:
     double ms = static_cast<double>(frames) * 1000.0 / rate;
     if(ms >= static_cast<double>(INT_MAX))
       return;
-    length_ms_ = static_cast<int>(ms + 0.5);
+    state_.length_ms_ = static_cast<int>(ms + 0.5);
     for(unsigned int i = 0; i < header_packets; i++)
-      stream_bytes -= ogg_->packet(i).size();
+      stream_bytes -= state_.ogg_->packet(i).size();
     double kbps = static_cast<double>(stream_bytes) * 8.0 / ms;
     if(ms > 0 && stream_bytes > 0 && kbps < static_cast<double>(INT_MAX))
-      bitrate_ = static_cast<int>(kbps + 0.5);
+      state_.bitrate_ = static_cast<int>(kbps + 0.5);
   }
 
   // ---------- MP4 ----------
@@ -1495,7 +1505,7 @@ private:
   // Note the item atoms TagLib would drop or change when it writes the tag again: a save is refused while the
   // caller hasn't set or removed them.
   void scan_mp4_items() {
-    MP4::Atoms atoms(file_.get());
+    MP4::Atoms atoms(state_.file_.get());
     MP4::Atom *ilst = atoms.find("moov", "udta", "meta", "ilst");
     if(!ilst)
       return;
@@ -1504,15 +1514,15 @@ private:
     for(const auto *atom : ilst->children()) {
       if(atom->length() < 8)
         continue;
-      file_->seek(atom->offset() + 8);
-      ByteVector contents = file_->readBlock(static_cast<size_t>(atom->length() - 8));
+      state_.file_->seek(atom->offset() + 8);
+      ByteVector contents = state_.file_->readBlock(static_cast<size_t>(atom->length() - 8));
       auto [name, item] = factory->parseItem(atom, contents);
       std::string key = name.to8Bit(true);
       std::string problem = mp4_atom_problem(atom->name(), contents, name, item);
       if(problem.empty() && item.isValid() && !seen.insert(key).second)
         problem = "is stored more than once, and TagLib keeps only the first";
       if(!problem.empty())
-        mp4_unsafe_.emplace(key, problem);
+        state_.mp4_unsafe_.emplace(key, problem);
     }
   }
 
@@ -1774,8 +1784,8 @@ private:
     py::dict d;
     std::string id(frame->frameID().data(), frame->frameID().size());
     d["id"] = id;
-    auto kept = factory_.originals.find(frame);
-    if(kept != factory_.originals.end()) {
+    auto kept = state_.factory_->originals.find(frame);
+    if(kept != state_.factory_->originals.end()) {
       d["data"] = to_py(kept->second.fields);
     } else {
       ByteVector rendered = frame->render();
@@ -1817,30 +1827,10 @@ private:
   py::object py_path_;  // the path as given, for OSError
   std::string display_, ext_;
   sys::Path real_path_;
-  sys::Identity identity_;
   bool read_only_ = true;
   std::mutex mutex_;
-  KeepingFactory factory_;  // before file_, which uses it, so it outlives it
   std::string format_;
-  std::unique_ptr<CheckedStream> stream_;
-  std::unique_ptr<TagLib::File> file_;
-  MPEG::File *mpeg_ = nullptr;
-  FLAC::File *flac_ = nullptr;
-  MP4::File *mp4_ = nullptr;
-  RIFF::WAV::File *wav_ = nullptr;
-  RiffLayout riff_layout_;
-  Ogg::File *ogg_ = nullptr;
-  // Vorbis comments: an Ogg comment packet's prefix, or none for FLAC
-  ByteVector comment_prefix_, comment_vendor_, comment_rest_;
-  std::vector<Comment> comments_;
-  ByteVector flac_comment_block_;  // as read, to tell whether a save has anything to write
-  bool flac_has_comment_block_ = false;
-  bool ogg_multiplexed_ = false;
-  int length_ms_ = -1, bitrate_ = -1;          // the first Ogg stream's, when the file has others
-  std::map<std::string, std::string> mp4_unsafe_;  // items TagLib can't write back, and why
-  // during a save: the ID3v2 tag's frames before keep_original_frames(), and those it replaced
-  std::vector<ID3v2::Frame *> frames_before_save_;
-  std::vector<std::unique_ptr<ID3v2::Frame>> replaced_frames_;
+  OpenFileState state_;
 };
 
 }  // namespace

@@ -34,11 +34,38 @@ bool truncate_fd(int fd, long long size);
 bool sync_fd(int fd);
 int close_fd(int fd);
 
-int make_temp(const Path &target, Path &temp);
 bool copy_metadata(int fd, const Identity &original);
-bool replace(const Path &from, const Path &to);
-void remove_file(const Path &path);
-void sync_dir(const Path &path);
+Path parent_directory(const Path &path);
+int sync_dir(const Path &directory);
 int copy_file(int src, int dst, unsigned long long size);
+
+class Descriptor {
+public:
+  explicit Descriptor(int fd) : fd_(fd) {}
+  ~Descriptor() { close(); }
+  Descriptor(const Descriptor &) = delete;
+  Descriptor &operator=(const Descriptor &) = delete;
+  int get() const { return fd_; }
+  int release();
+  int close();
+
+private:
+  int fd_;
+};
+
+class TemporaryFile {
+public:
+  explicit TemporaryFile(const Path &target);
+  ~TemporaryFile();
+  int fd() const { return fd_.get(); }
+  const Path &path() const { return path_; }
+  int close() { return fd_.close(); }
+  bool commit(const Path &target, const Identity &expected);
+
+private:
+  Path path_;
+  Descriptor fd_;
+  bool pending_;
+};
 
 }  // namespace taglib_pybind::file_io

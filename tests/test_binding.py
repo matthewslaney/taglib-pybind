@@ -10,7 +10,9 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from mutagen.flac import FLAC, Picture
@@ -351,6 +353,57 @@ class TestSaveSafety(BindingCase):
         finally:
             first.close()
             second.close()
+
+    def test_simultaneous_saves_of_the_same_file_have_one_winner(self):
+        p = self.audio("shared.wav")
+        with p.open("r+b") as audio:
+            audio.truncate(32 << 20)
+        ready = threading.Barrier(2)
+
+        def save_title(f, title):
+            f.id3v2_add("TIT2", b"\x03" + title.encode())
+            ready.wait(timeout=10)
+            try:
+                f.save()
+                return title
+            except taglib_pybind.Error as error:
+                self.assertIn("replaced after it was opened", str(error))
+                return None
+
+        with taglib_pybind.File(p) as first, taglib_pybind.File(p) as second:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first_result = pool.submit(save_title, first, "First")
+                second_result = pool.submit(save_title, second, "Second")
+                winners = [title for title in (first_result.result(), second_result.result()) if title is not None]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(WAVE(p).tags["TIT2"].text, winners)
+        self.assertEqual(temp_files(self.dir), [])
+
+    @unittest.skipIf(os.name == "nt", "os.replace cannot overwrite an open target on Windows")
+    def test_external_replacement_during_copy_survives(self):
+        p = self.audio("original.wav")
+        with p.open("r+b") as audio:
+            audio.truncate(96 << 20)
+        replacement = self.audio("replacement.wav", tags={"TITLE": ["External"]})
+        expected = replacement.read_bytes()
+
+        def replace_during_copy():
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if temp_files(self.dir):
+                    os.replace(replacement, p)
+                    return
+                time.sleep(0.001)
+            self.fail("save never created a temporary copy")
+
+        with taglib_pybind.File(p) as f:
+            f.id3v2_add("TIT2", b"\x03Ours")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                external = pool.submit(replace_during_copy)
+                self.assertRaisesRegex(taglib_pybind.Error, "replaced after it was opened", f.save)
+                external.result()
+        self.assertEqual(p.read_bytes(), expected)
+        self.assertEqual(temp_files(self.dir), [])
 
     def test_edit_in_place_by_another_program_refuses_save(self):
         p = self.audio("a.mp3", tags={"TITLE": ["One"]})

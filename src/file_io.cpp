@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cwchar>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -29,6 +30,26 @@ namespace taglib_pybind::file_io {
 
 namespace {
 constexpr size_t COPY_CHUNK = 1 << 20;
+
+bool target_unchanged(const Path &path, const Identity &expected) {
+  Identity now;
+  if(!path_identity(path, now))
+    return false;
+  if(!now.same_file(expected) || !now.same_content(expected)) {
+    errno = EBUSY;
+    return false;
+  }
+  return true;
+}
+}  // namespace
+
+Path parent_directory(const Path &path) {
+#ifdef _WIN32
+  size_t slash = path.find_last_of(L"\\/");
+#else
+  size_t slash = path.find_last_of('/');
+#endif
+  return slash == Path::npos ? Path() : path.substr(0, slash + 1);
 }
 
 #ifdef _WIN32
@@ -92,7 +113,7 @@ bool identity(int fd, Identity &id) {
 
 bool path_identity(const Path &p, Identity &id) {
   HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                         FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if(h == INVALID_HANDLE_VALUE) {
     errno = errno_from(GetLastError());
     return false;
@@ -157,8 +178,7 @@ bool sync_fd(int fd) { return _commit(fd) == 0; }
 int close_fd(int fd) { return _close(fd); }
 
 int make_temp(const Path &target, Path &tmp) {
-  size_t slash = target.find_last_of(L"\\/");
-  Path dir = slash == Path::npos ? Path() : target.substr(0, slash + 1);
+  Path dir = parent_directory(target);
   std::random_device rd;
   for(int i = 0; i < 100; i++) {
     wchar_t suffix[16];
@@ -210,10 +230,12 @@ bool posix_rename(const Path &from, const Path &to) {
   return ok != 0;
 }
 
-bool replace(const Path &from, const Path &to) {
+static bool replace(const Path &from, const Path &to, const Identity &expected) {
   // Antivirus scanners and the search indexer open new files for a moment; wait for them (up to about a second)
   DWORD e = 0;
   for(int attempt = 0; attempt < 20; attempt++) {
+    if(!target_unchanged(to, expected))
+      return false;
     // a plain rename where POSIX semantics aren't there (Windows before 10 1709, FAT): it fails while `to` is open
     if(posix_rename(from, to) ||
        MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
@@ -228,7 +250,7 @@ bool replace(const Path &from, const Path &to) {
 }
 
 void remove_file(const Path &p) { _wunlink(p.c_str()); }
-void sync_dir(const Path &) {}
+int sync_dir(const Path &) { return 0; }
 
 #else  // POSIX
 
@@ -266,7 +288,7 @@ bool identity(int fd, Identity &id) {
 
 bool path_identity(const Path &p, Identity &id) {
   struct stat st;
-  if(::stat(p.c_str(), &st) != 0)
+  if(::lstat(p.c_str(), &st) != 0)
     return false;
   fill(st, id);
   return true;
@@ -325,20 +347,11 @@ bool sync_fd(int fd) {
 
 int close_fd(int fd) { return ::close(fd); }
 
-std::string dir_of(const Path &target) {
-  size_t slash = target.find_last_of('/');
-  return slash == Path::npos ? std::string() : target.substr(0, slash + 1);
-}
-
 int make_temp(const Path &target, Path &tmp) {
-  std::string tmpl = dir_of(target) + ".taglib-pybind-XXXXXX";
-  std::vector<char> buf(tmpl.begin(), tmpl.end());
-  buf.push_back('\0');
-  int fd = mkstemp(buf.data());
-  if(fd >= 0) {
+  tmp = parent_directory(target) + ".taglib-pybind-XXXXXX";
+  int fd = mkstemp(tmp.data());
+  if(fd >= 0)
     fcntl(fd, F_SETFD, FD_CLOEXEC);
-    tmp = buf.data();
-  }
   return fd;
 }
 
@@ -356,16 +369,22 @@ bool copy_metadata(int fd, const Identity &orig) {
   return errno == EPERM || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS || errno == EINVAL;
 }
 
-bool replace(const Path &from, const Path &to) { return ::rename(from.c_str(), to.c_str()) == 0; }
+static bool replace(const Path &from, const Path &to, const Identity &expected) {
+  return target_unchanged(to, expected) && ::rename(from.c_str(), to.c_str()) == 0;
+}
 void remove_file(const Path &p) { ::unlink(p.c_str()); }
 
-void sync_dir(const Path &target) {
-  std::string dir = dir_of(target);
-  int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_CLOEXEC);
-  if(fd >= 0) {
-    fsync(fd);
-    ::close(fd);
+int sync_dir(const Path &dir) {
+  Descriptor fd(::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_CLOEXEC));
+  if(fd.get() < 0)
+    return errno;
+  while(fsync(fd.get()) != 0) {
+    if(errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP)
+      return 0;  // this filesystem does not support syncing directories
+    if(errno != EINTR)
+      return errno;
   }
+  return 0;
 }
 #endif
 
@@ -385,6 +404,26 @@ int copy_file(int src, int dst, unsigned long long size) {
     done += n;
   }
   return 0;
+}
+
+int Descriptor::release() { return std::exchange(fd_, -1); }
+
+int Descriptor::close() { return fd_ < 0 ? 0 : close_fd(release()); }
+
+TemporaryFile::TemporaryFile(const Path &target) : fd_(make_temp(target, path_)), pending_(fd_.get() >= 0) {}
+
+TemporaryFile::~TemporaryFile() {
+  if(pending_) {
+    fd_.close();
+    remove_file(path_);
+  }
+}
+
+bool TemporaryFile::commit(const Path &target, const Identity &expected) {
+  if(!replace(path_, target, expected))
+    return false;
+  pending_ = false;
+  return true;
 }
 
 }  // namespace taglib_pybind::file_io
