@@ -60,7 +60,7 @@ def _ffmpeg(args):
     return result.stdout
 
 
-def audio_md5(path, ffmpeg=FFMPEG):
+def audio_md5(path):
     """MD5 of every audio stream's stored (compressed or PCM) packets, ignoring container metadata.
 
     Fails if ffmpeg reports any error while reading the file, even when it exits with 0."""

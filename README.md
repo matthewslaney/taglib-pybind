@@ -9,7 +9,7 @@ Pre-release: this is the first, low-level part of a complete binding to TagLib; 
 ```python
 import taglib_pybind
 with taglib_pybind.File("song.mp3") as f:
-    f.id3v2_version                      # 3 or 4, None without a tag
+    f.id3v2_version                      # 2, 3 or 4, None without a tag
     f.id3v2_frames()                     # [{"id": "TIT2", "text": ["Song"], "data": b"..."}, ...] in the file's order
     f.id3v2_remove([0])                  # by position in that list
     f.id3v2_add("TXXX", b"\x03ENERGY\x008")   # a frame's ID3v2.4 field bytes, written as given
@@ -21,15 +21,19 @@ data; a missing or unreadable file, or a failed write, raises Python's own `OSEr
 
 ## Saving
 
-`save()` never writes the file in place. It copies the file next to itself, writes the copy, flushes it to disk and
-renames it over the original, so a failed write (a full disk, a quota) raises `OSError` and leaves the original as it
-was. After a failed save the `File` is read again from disk, and its unsaved edits are gone. Because of the rename:
+`save()` without edits leaves the file in place. An explicit ID3v2 version requests a rewrite, and `save()` with ID3v2
+edits defaults to version 4. A write uses a neighboring copy. The binding edits, flushes, and validates the copy before
+renaming it over the original. If that write fails before the rename, the original stays intact and the `File` reloads
+from disk, discarding its unsaved edits. If directory sync fails after the rename on POSIX, the write is committed
+and `OSError` reports the sync failure.
 
 - saving needs permission to create files in the file's directory, not only to write the file;
-- the file keeps its permissions (and its owner and group where the process may set them), but a hard link to it
-  keeps the old contents; a symbolic link is followed, so the file it points to is the one replaced;
-- `save()` refuses (with `Error`) to write a file that was replaced, moved or changed since it was opened or last
-  saved, for example by another `File` on the same path: open it again to edit it;
+- on macOS and Linux the copy preserves mode bits, access ACLs, and extended attributes. On Windows it preserves
+  discretionary ACLs, file attributes, and NTFS named streams. Ownership is preserved where the process may set it.
+  A replacement leaves hard links pointing to the old contents. Symbolic links are resolved when opened;
+- saves from handles opened on the same file within one Python process are serialized. The binding checks for stale
+  contents when starting a save and again immediately before changing the destination. Independent writers can race
+  the final rename;
 - on Windows the file is replaced while other programs have it open, as on macOS and Linux, if they let it be deleted
   (most do). Before Windows 10 1709, and on FAT drives, a file another program has open can't be saved.
 
@@ -54,7 +58,8 @@ while it writes.
   the other streams' pages. In a chained Ogg file, `length` and `bitrate` are those of the first stream, whose tags
   these are.
 - **WAV**: the ID3v2 chunk is written by taglib-pybind; the file's other chunks (bext, iXML, LIST, ...) are left as
-  they are. A WAV file without `fmt ` and `data` chunks isn't opened, nor is an RF64 or BW64 file (over 4 GiB).
+  they are. The reader requires `fmt ` and `data` chunks inside the declared RIFF container. Saving a WAV with multiple
+  ID3v2 chunks raises `Error`. RF64 and BW64 are unsupported.
 
 ## Building
 
@@ -85,7 +90,7 @@ python -m unittest -v
 TAGLIB_PYBIND_BIG_TESTS=1 python -m unittest -v   # also the tests that need more than 1 GiB of memory
 ```
 
-A test is skipped only when ffmpeg or one of its encoders is missing, or the platform lacks what it tests.
+Some tests require a particular platform, filesystem capability, or ffmpeg encoder. The large-tag test is opt-in.
 `.github/workflows/tests.yml` runs the suite on Linux (x86-64 and ARM), macOS and Windows on every push, and builds
 once with the oldest build tools the project declares; the release workflow runs it against every wheel.
 

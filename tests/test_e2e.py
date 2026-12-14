@@ -116,7 +116,7 @@ class TestEndToEndRoundTrips(E2ECase):
             f.id3v2_add("TXXX", b"\x03ENERGY\x009")
             f.save(3)
         frames_after = raw_id3v2(mp3.read_bytes())[1]
-        # every frame as it was stored, header flags included, plus the new one (converted to UTF-16 for ID3v2.3).
+        # Compare the stored frames (the fixture has zero flags), plus the new one converted to UTF-16 for ID3v2.3.
         # TagLib's ID3v2.3 writer makes a new TCON frame, at the end of the tag, from the old one's text.
         new = [fr for fr in frames_after if fr not in frames_before and fr[0] != "TCON"]
         self.assertEqual([fr[0] for fr in new], ["TXXX"])

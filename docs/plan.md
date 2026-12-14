@@ -34,20 +34,18 @@ covers it; ZippyTag pins a version and moves over then.
 
 ## Fixes beyond TagLib
 
-TagLib's own behaviour is the default. Two fixes found for ZippyTag are options until TagLib takes them
-(`File(path, keep_frames=True, exact_ogg_comments=True)`):
-- `keep_frames`: ID3v2 frames the caller doesn't change are written back as read, not rendered again.
-- `exact_ogg_comments`: Ogg comments read and written byte for byte, keeping names' case and zero bytes in values.
+The current flat API applies preservation by default. It keeps original ID3v2 frame payloads where the target tag
+version permits it and keeps the case and raw bytes of untouched Vorbis comments in FLAC and Ogg. The
+[README](../README.md#what-is-written-back-as-it-was) describes the exceptions and the conditions that block a save.
 
 Plain bug fixes are applied to TagLib's source at build time (`patches/`) and offered upstream; each comes out
 once a TagLib release has it.
 
 ## Phases
 
-1. Everyday layer, file objects and bytes, the two options (3-4 days).
-2. Full layer, format by format, with tests (about 2 weeks).
-3. Packaging: wheels with cibuildwheel on GitHub Actions (macOS universal2; Linux manylinux x86_64 and aarch64;
-   Windows x64 and arm64), type stubs, API docs, a release workflow (about a week).
+1. Everyday layer, including file objects and bytes.
+2. Full layer, format by format, with tests.
+3. Type stubs and API documentation. The [release workflow](releasing.md) already builds the platform wheels and sdist.
 4. 1.0 on PyPI.
 
 ## Tests
