@@ -22,8 +22,14 @@
 #include <io.h>
 #include <share.h>
 #include <windows.h>
+#include <aclapi.h>
 #else
 #include <unistd.h>
+#ifdef __APPLE__
+#include <copyfile.h>
+#elif defined(__linux__)
+#include <sys/xattr.h>
+#endif
 #endif
 
 namespace taglib_pybind::file_io {
@@ -198,7 +204,58 @@ int make_temp(const Path &target, Path &tmp) {
   return -1;
 }
 
-bool copy_metadata(int, const Identity &) { return true; }
+int TemporaryFile::copy_from(const Path &source, int, const Identity &) {
+  if(fd_.close() != 0)
+    return errno;
+  // CopyFile preserves alternate streams, extended attributes and file attributes along with the audio.
+  if(!CopyFileW(source.c_str(), path_.c_str(), FALSE))
+    return errno_from(GetLastError());
+  int copied = -1;
+  errno_t result = _wsopen_s(&copied, path_.c_str(), _O_RDWR | _O_BINARY, _SH_DENYNO, 0);
+  if(result == 0)
+    fd_.reset(copied);
+  return result;
+}
+
+bool TemporaryFile::preserve_metadata(int source_fd, const Identity &) const {
+  auto source = reinterpret_cast<HANDLE>(_get_osfhandle(source_fd));
+  PSID owner = nullptr, group = nullptr;
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  DWORD result = GetSecurityInfo(source, SE_FILE_OBJECT,
+                                 OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                 &owner, &group, &dacl, nullptr, &descriptor);
+  if(result == ERROR_NOT_SUPPORTED || result == ERROR_INVALID_FUNCTION)
+    return true;  // e.g. FAT has no discretionary ACL
+  if(result != ERROR_SUCCESS) {
+    errno = errno_from(result);
+    return false;
+  }
+
+  SECURITY_DESCRIPTOR_CONTROL control;
+  DWORD revision;
+  if(!GetSecurityDescriptorControl(descriptor, &control, &revision)) {
+    result = GetLastError();
+  } else {
+    SECURITY_INFORMATION flags = DACL_SECURITY_INFORMATION;
+    flags |= control & SE_DACL_PROTECTED ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION;
+    result = SetNamedSecurityInfoW(const_cast<wchar_t *>(path_.c_str()), SE_FILE_OBJECT, flags,
+                                   nullptr, nullptr, dacl, nullptr);
+    if(result == ERROR_SUCCESS) {
+      // Setting a different owner or primary group can require privileges the process does not have.
+      if(owner)
+        SetNamedSecurityInfoW(const_cast<wchar_t *>(path_.c_str()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                              owner, nullptr, nullptr, nullptr);
+      if(group)
+        SetNamedSecurityInfoW(const_cast<wchar_t *>(path_.c_str()), SE_FILE_OBJECT, GROUP_SECURITY_INFORMATION,
+                              nullptr, group, nullptr, nullptr);
+    }
+  }
+  LocalFree(descriptor);
+  if(result != ERROR_SUCCESS)
+    errno = errno_from(result);
+  return result == ERROR_SUCCESS;
+}
 
 // SetFileInformationByHandle's FileRenameInfoEx (Windows 10 1709 and later), declared here as older SDK headers leave
 // it out
@@ -249,7 +306,12 @@ static bool replace(const Path &from, const Path &to, const Identity &expected) 
   return false;
 }
 
-void remove_file(const Path &p) { _wunlink(p.c_str()); }
+void remove_file(const Path &p) {
+  DWORD attrs = GetFileAttributesW(p.c_str());
+  if(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY))
+    SetFileAttributesW(p.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+  _wunlink(p.c_str());
+}
 int sync_dir(const Path &) { return 0; }
 
 #else  // POSIX
@@ -355,18 +417,65 @@ int make_temp(const Path &target, Path &tmp) {
   return fd;
 }
 
-// the copy takes the original's permissions, and its owner where this process may set that
-bool copy_metadata(int fd, const Identity &orig) {
-  if(fchown(fd, static_cast<uid_t>(orig.uid), static_cast<gid_t>(orig.gid)) != 0) {
-    // only root can give a file away; the group alone may still be settable
-    if(fchown(fd, static_cast<uid_t>(-1), static_cast<gid_t>(orig.gid)) != 0) {
+#ifdef __linux__
+// On Linux, access ACLs are stored alongside the other extended attributes.
+static bool copy_attributes(int src, int dst) {
+  ssize_t list_size = flistxattr(src, nullptr, 0);
+  if(list_size < 0)
+    return errno == ENOTSUP || errno == EOPNOTSUPP;
+  std::vector<char> names(static_cast<size_t>(list_size));
+  if(list_size > 0) {
+    list_size = flistxattr(src, names.data(), names.size());
+    if(list_size < 0)
+      return false;
+  }
+  constexpr const char *acl = "system.posix_acl_access";
+  bool has_acl = false;
+  for(size_t offset = 0; offset < static_cast<size_t>(list_size);) {
+    const char *name = names.data() + offset;
+    offset += std::strlen(name) + 1;
+    has_acl |= std::strcmp(name, acl) == 0;
+    ssize_t size = fgetxattr(src, name, nullptr, 0);
+    if(size < 0)
+      return false;
+    std::vector<char> value(static_cast<size_t>(size));
+    if(size && fgetxattr(src, name, value.data(), value.size()) != size) {
+      errno = EIO;
+      return false;
+    }
+    // Some system attributes, such as a SELinux label, may already be set correctly.
+    std::vector<char> existing(value.size());
+    if(fgetxattr(dst, name, existing.data(), existing.size()) == size && existing == value)
+      continue;
+    if(fsetxattr(dst, name, value.data(), value.size(), 0) != 0)
+      return false;
+  }
+  // The temp file may have inherited a default directory ACL absent from the original.
+  return has_acl || fremovexattr(dst, acl) == 0 || errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP;
+}
+#endif
+
+bool TemporaryFile::preserve_metadata(int source_fd, const Identity &orig) const {
+  int dest = fd();
+  if(fchown(dest, static_cast<uid_t>(orig.uid), static_cast<gid_t>(orig.gid)) != 0)
+    fchown(dest, static_cast<uid_t>(-1), static_cast<gid_t>(orig.gid));
+  if(fchmod(dest, static_cast<mode_t>(orig.mode & 07777)) != 0) {
+    const int error = errno;
+    Identity current;
+    // Filesystems with fixed permissions may reject chmod even when the mode already matches.
+    if(!identity(dest, current) || (current.mode & 07777) != (orig.mode & 07777)) {
+      errno = error;
+      return false;
     }
   }
-  if(fchmod(fd, static_cast<mode_t>(orig.mode & 07777)) == 0)
-    return true;
-  // A file system without Unix permissions (FAT, exFAT, some SMB and FUSE mounts) may refuse to change them, which
-  // it can't store anyway. This process owns the copy, so elsewhere these errors don't happen.
-  return errno == EPERM || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS || errno == EINVAL;
+#ifdef __APPLE__
+  return fcopyfile(source_fd, dest, nullptr, COPYFILE_ACL | COPYFILE_XATTR) == 0;
+#elif defined(__linux__)
+  return copy_attributes(source_fd, dest);
+#else
+  (void)source_fd;
+  return true;
+#endif
 }
 
 static bool replace(const Path &from, const Path &to, const Identity &expected) {
@@ -388,8 +497,9 @@ int sync_dir(const Path &dir) {
 }
 #endif
 
-// copy `size` bytes of `src` to `dst`; 0 or an errno value
-int copy_file(int src, int dst, unsigned long long size) {
+#ifndef _WIN32
+int TemporaryFile::copy_from(const Path &, int src, const Identity &original) {
+  const auto size = original.size;
   std::vector<char> buf(COPY_CHUNK);
   unsigned long long done = 0;
   while(done < size) {
@@ -399,16 +509,22 @@ int copy_file(int src, int dst, unsigned long long size) {
       return errno ? errno : EIO;
     if(static_cast<size_t>(r) != n)
       return EIO;  // the file got shorter while it was being copied
-    if(!write_at(dst, buf.data(), n, static_cast<long long>(done)))
+    if(!write_at(fd(), buf.data(), n, static_cast<long long>(done)))
       return errno ? errno : EIO;
     done += n;
   }
   return 0;
 }
+#endif
 
 int Descriptor::release() { return std::exchange(fd_, -1); }
 
 int Descriptor::close() { return fd_ < 0 ? 0 : close_fd(release()); }
+
+void Descriptor::reset(int fd) {
+  close();
+  fd_ = fd;
+}
 
 TemporaryFile::TemporaryFile(const Path &target) : fd_(make_temp(target, path_)), pending_(fd_.get() >= 0) {}
 

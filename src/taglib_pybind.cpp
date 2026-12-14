@@ -920,7 +920,8 @@ private:
     sys::TemporaryFile temp(real_path_);
     if(temp.fd() < 0)
       throw_io_error(errno);
-    if(int error = sys::copy_file(state_.stream_->original_fd(), temp.fd(), state_.identity_.size))
+    const int source_fd = state_.stream_->original_fd();
+    if(int error = temp.copy_from(real_path_, source_fd, state_.identity_))
       throw_io_error(error);
 
     state_.stream_->redirect(temp.fd());
@@ -942,7 +943,7 @@ private:
     if(!saved)
       throw Error("TagLib couldn't save " + display_);
 
-    if(!sys::copy_metadata(temp.fd(), state_.identity_) || !sys::sync_fd(temp.fd()) || temp.close() != 0)
+    if(!temp.preserve_metadata(source_fd, state_.identity_) || !sys::sync_fd(temp.fd()) || temp.close() != 0)
       throw_io_error(errno);
 
     auto previous = std::exchange(state_, OpenFileState{});

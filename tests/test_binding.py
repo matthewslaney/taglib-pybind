@@ -468,6 +468,57 @@ class TestSaveSafety(BindingCase):
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
         self.assertEqual(temp_files(self.dir), [])
 
+    @unittest.skipUnless(sys.platform == "darwin", "needs macOS ACL and xattr tools")
+    def test_macos_acl_and_extended_attribute_survive_save(self):
+        p = self.audio("a.mp3")
+        attr = "org.taglib-pybind.test"
+        subprocess.run(["xattr", "-w", attr, "keep me", str(p)], check=True)
+        subprocess.run(["chmod", "+a", "everyone deny execute", str(p)], check=True)
+        with taglib_pybind.File(p) as f:
+            f.id3v2_add("TIT2", b"\x03Edited")
+            f.save()
+        self.assertEqual(subprocess.check_output(["xattr", "-p", attr, str(p)]).strip(), b"keep me")
+        self.assertIn("deny execute", subprocess.check_output(["ls", "-le", str(p)], text=True))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs Linux xattr syscalls and ACL format")
+    def test_linux_acl_and_extended_attribute_survive_save(self):
+        p = self.audio("a.mp3")
+        attribute = "user.taglib-pybind.test"
+        acl_attribute = "system.posix_acl_access"
+        other_uid = 65534 if os.geteuid() != 65534 else 65533
+        acl = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, perms, uid)
+            for tag, perms, uid in (
+                (1, 6, 0xFFFFFFFF), (2, 4, other_uid), (4, 4, 0xFFFFFFFF),
+                (16, 4, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF),
+            )
+        )
+        try:
+            os.setxattr(p, attribute, b"raw\0data")
+            os.setxattr(p, acl_attribute, acl)
+        except OSError as error:
+            if error.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                self.skipTest("this filesystem does not support extended attributes and ACLs")
+            raise
+        with taglib_pybind.File(p) as f:
+            f.id3v2_add("TIT2", b"\x03Edited")
+            f.save()
+        self.assertEqual(os.getxattr(p, attribute), b"raw\0data")
+        self.assertEqual(os.getxattr(p, acl_attribute), acl)
+
+    @unittest.skipUnless(os.name == "nt", "needs Windows NTFS streams and ACL tools")
+    def test_windows_acl_and_named_stream_survive_save(self):
+        p = self.audio("a.mp3")
+        stream = Path(str(p) + ":taglib-pybind-test")
+        stream.write_bytes(b"raw\0data")
+        subprocess.run(["icacls", str(p), "/grant", "*S-1-1-0:(RX)"], check=True, capture_output=True)
+        before = subprocess.check_output(["icacls", str(p)])
+        with taglib_pybind.File(p) as f:
+            f.id3v2_add("TIT2", b"\x03Edited")
+            f.save()
+        self.assertEqual(stream.read_bytes(), b"raw\0data")
+        self.assertEqual(subprocess.check_output(["icacls", str(p)]), before)
+
     @unittest.skipIf(os.name == "nt" or IS_ROOT, "needs POSIX directory permissions that apply to this user")
     def test_unwritable_directory_raises_and_keeps_the_file(self):
         sub = self.dir / "ro"

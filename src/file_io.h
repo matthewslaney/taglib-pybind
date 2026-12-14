@@ -34,10 +34,8 @@ bool truncate_fd(int fd, long long size);
 bool sync_fd(int fd);
 int close_fd(int fd);
 
-bool copy_metadata(int fd, const Identity &original);
 Path parent_directory(const Path &path);
 int sync_dir(const Path &directory);
-int copy_file(int src, int dst, unsigned long long size);
 
 class Descriptor {
 public:
@@ -48,6 +46,7 @@ public:
   int get() const { return fd_; }
   int release();
   int close();
+  void reset(int fd);
 
 private:
   int fd_;
@@ -59,6 +58,8 @@ public:
   ~TemporaryFile();
   int fd() const { return fd_.get(); }
   const Path &path() const { return path_; }
+  int copy_from(const Path &source, int source_fd, const Identity &original);
+  bool preserve_metadata(int source_fd, const Identity &original) const;
   int close() { return fd_.close(); }
   bool commit(const Path &target, const Identity &expected);
 
