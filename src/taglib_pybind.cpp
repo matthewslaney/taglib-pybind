@@ -154,6 +154,7 @@ struct Identity {
   unsigned int mode = 0;
   long long uid = -1, gid = -1;
   bool is_dir() const { return (mode & 0170000) == 0040000; }
+  bool is_regular() const { return (mode & 0170000) == 0100000; }
   bool same_file(const Identity &o) const { return dev == o.dev && ino == o.ino; }
   bool same_content(const Identity &o) const { return size == o.size && mtime == o.mtime && mtime_frac == o.mtime_frac; }
 };
@@ -212,6 +213,8 @@ bool identity(int fd, Identity &id) {
     return false;
   }
   fill(info, id);
+  if(GetFileType(h) != FILE_TYPE_DISK)
+    id.mode = 0;
   return true;
 }
 
@@ -360,7 +363,7 @@ void sync_dir(const Path &) {}
 int open_read(const Path &p) {
   int fd;
   do
-    fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   while(fd < 0 && errno == EINTR);
   return fd;
 }
@@ -1140,6 +1143,10 @@ private:
     if(id.is_dir()) {
       sys::close_fd(fd);
       raise_os_error(EISDIR);
+    }
+    if(!id.is_regular()) {
+      sys::close_fd(fd);
+      throw Error("not a regular file: " + display_);
     }
     identity_ = id;
     read_only_ = !sys::writable(real_path_);

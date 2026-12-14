@@ -193,6 +193,21 @@ class TestOpeningClosingAndProperties(BindingCase):
                 p.write_bytes(data)
                 self.assertRaises(taglib_pybind.Error, taglib_pybind.File, p)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a POSIX named pipe")
+    def test_named_pipe_is_rejected_without_waiting_for_a_writer(self):
+        pipe = self.dir / "pipe.mp3"
+        os.mkfifo(pipe)
+        child = textwrap.dedent("""
+            import sys, taglib_pybind
+            try:
+                taglib_pybind.File(sys.argv[1])
+            except taglib_pybind.Error as e:
+                print(e)
+        """)
+        result = subprocess.run([sys.executable, "-c", child, str(pipe)], check=True,
+                                capture_output=True, text=True, timeout=10)
+        self.assertIn("not a regular file", result.stdout)
+
     @unittest.skipIf(os.name == "nt" or IS_ROOT, "needs POSIX permissions that apply to this user")
     def test_permissions_on_open_and_save(self):
         unreadable = self.audio("unreadable.flac")
