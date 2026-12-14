@@ -60,7 +60,7 @@ Path parent_directory(const Path &path) {
 }
 
 #ifdef _WIN32
-int errno_from(DWORD e) {
+static int errno_from(DWORD e) {
   switch(e) {
   case ERROR_FILE_NOT_FOUND:
   case ERROR_PATH_NOT_FOUND:
@@ -80,7 +80,7 @@ int errno_from(DWORD e) {
   }
 }
 
-void fill(const BY_HANDLE_FILE_INFORMATION &info, Identity &id) {
+static void fill(const BY_HANDLE_FILE_INFORMATION &info, Identity &id) {
   id.dev = info.dwVolumeSerialNumber;
   id.ino = (static_cast<unsigned long long>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
   id.size = (static_cast<unsigned long long>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
@@ -142,8 +142,12 @@ int SaveLock::acquire(const Path &, const Identity &expected) {
   // A named mutex survives closing the original file handle before a legacy Windows rename.
   auto name = L"Global\\taglib-pybind-save-" + std::to_wstring(expected.dev) + L"-" + std::to_wstring(expected.ino);
   HANDLE mutex = CreateMutexExW(nullptr, name.c_str(), 0, SYNCHRONIZE | MUTEX_MODIFY_STATE);
-  if(!mutex)
-    return errno_from(GetLastError());
+  if(!mutex) {
+    // Another user's process made the mutex, and its default security keeps others out. The lock only makes savers
+    // take turns (the identity checks keep a save from overwriting a changed file), so save without it.
+    const DWORD e = GetLastError();
+    return e == ERROR_ACCESS_DENIED ? 0 : errno_from(e);
+  }
   DWORD result = WaitForSingleObject(mutex, INFINITE);
   if(result == WAIT_OBJECT_0 || result == WAIT_ABANDONED) {
     mutex_ = mutex;
@@ -207,7 +211,7 @@ bool truncate_fd(int fd, long long length) {
 bool sync_fd(int fd) { return _commit(fd) == 0; }
 int close_fd(int fd) { return _close(fd); }
 
-int make_temp(const Path &target, Path &tmp) {
+static int make_temp(const Path &target, Path &tmp) {
   Path dir = parent_directory(target);
   std::random_device rd;
   for(int i = 0; i < 100; i++) {
@@ -294,7 +298,7 @@ constexpr auto FILE_RENAME_INFO_EX = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
 
 // Rename `from` over `to` as POSIX does: `to`'s name is replaced even while other programs have it open (allowing it
 // to be deleted, as most do, and as this module does), and they go on reading the old file
-bool posix_rename(const Path &from, const Path &to) {
+static bool posix_rename(const Path &from, const Path &to) {
   HANDLE h = CreateFileW(from.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if(h == INVALID_HANDLE_VALUE)
@@ -330,7 +334,7 @@ static bool replace(const Path &from, const Path &to, const Identity &expected) 
   return false;
 }
 
-void remove_file(const Path &p) {
+static void remove_file(const Path &p) {
   DWORD attrs = GetFileAttributesW(p.c_str());
   if(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY))
     SetFileAttributesW(p.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
@@ -348,7 +352,7 @@ int open_read(const Path &p) {
   return fd;
 }
 
-void fill(const struct stat &st, Identity &id) {
+static void fill(const struct stat &st, Identity &id) {
   id.dev = static_cast<unsigned long long>(st.st_dev);
   id.ino = static_cast<unsigned long long>(st.st_ino);
   id.size = static_cast<unsigned long long>(st.st_size);
@@ -398,8 +402,13 @@ int SaveLock::acquire(const Path &path, const Identity &expected) {
   if(!current.same_file(expected) || !current.is_regular())
     return EBUSY;
   while(flock(fd, LOCK_EX) != 0) {
-    if(errno != EINTR)
-      return errno;
+    if(errno == EINTR)
+      continue;
+    // The lock only makes savers take turns; the identity checks are what keep a save from overwriting a changed
+    // file. Where the filesystem has no locks (NFS without a lock daemon, some SMB and FUSE mounts), save without one.
+    if(errno == ENOLCK || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS)
+      return 0;
+    return errno;
   }
   file_.reset(candidate.release());
   return 0;
@@ -458,7 +467,7 @@ bool sync_fd(int fd) {
 
 int close_fd(int fd) { return ::close(fd); }
 
-int make_temp(const Path &target, Path &tmp) {
+static int make_temp(const Path &target, Path &tmp) {
   tmp = parent_directory(target) + ".taglib-pybind-XXXXXX";
   int fd = mkstemp(tmp.data());
   if(fd >= 0)
@@ -530,7 +539,7 @@ bool TemporaryFile::preserve_metadata(int source_fd, const Identity &orig) const
 static bool replace(const Path &from, const Path &to, const Identity &expected) {
   return target_unchanged(to, expected) && ::rename(from.c_str(), to.c_str()) == 0;
 }
-void remove_file(const Path &p) { ::unlink(p.c_str()); }
+static void remove_file(const Path &p) { ::unlink(p.c_str()); }
 
 int sync_dir(const Path &dir) {
   Descriptor fd(::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_CLOEXEC));

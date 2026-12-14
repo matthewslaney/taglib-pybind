@@ -34,9 +34,10 @@ covers it; ZippyTag pins a version and moves over then.
 
 ## Fixes beyond TagLib
 
-The current flat API applies preservation by default. It keeps original ID3v2 frame payloads where the target tag
-version permits it and keeps the case and raw bytes of untouched Vorbis comments in FLAC and Ogg. The
-[README](../README.md#what-is-written-back-as-it-was) describes the exceptions and the conditions that block a save.
+What were two options for ZippyTag are now how the binding always works: ID3v2 frames the caller doesn't change
+are written back as read where the tag's version allows, and Vorbis comments the caller doesn't change keep their
+names' case and their bytes. The [README](../README.md#what-is-written-back-as-it-was) lists the exceptions and what
+stops a save.
 
 Plain bug fixes are applied to TagLib's source at build time (`patches/`) and offered upstream; each comes out
 once a TagLib release has it.

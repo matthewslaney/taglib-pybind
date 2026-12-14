@@ -21,19 +21,21 @@ data; a missing or unreadable file, or a failed write, raises Python's own `OSEr
 
 ## Saving
 
-`save()` without edits leaves the file in place. An explicit ID3v2 version requests a rewrite, and `save()` with ID3v2
-edits defaults to version 4. A write uses a neighboring copy. The binding edits, flushes, and validates the copy before
-renaming it over the original. If that write fails before the rename, the original stays intact and the `File` reloads
-from disk, discarding its unsaved edits. If directory sync fails after the rename on POSIX, the write is committed
-and `OSError` reports the sync failure.
+`save()` never writes the file in place. It copies the file next to itself, writes the copy, flushes it to disk,
+reads it back to check it and only then renames it over the original, so a failed write (a full disk, a quota) raises
+`OSError` and leaves the original as it was. After a failed save the `File` is read again from disk, and its unsaved
+edits are gone. (If the rename succeeds but flushing the directory afterwards fails, the save has happened; `OSError`
+says so.) A `save()` with nothing changed writes nothing, unless it's given an ID3v2 version: `save(3)` rewrites an
+ID3v2 tag as version 3, and an edited ID3v2 tag is saved as version 4 by default. Because of the rename:
 
 - saving needs permission to create files in the file's directory, not only to write the file;
-- on macOS and Linux the copy preserves mode bits, access ACLs, and extended attributes. On Windows it preserves
-  discretionary ACLs, file attributes, and NTFS named streams. Ownership is preserved where the process may set it.
-  A replacement leaves hard links pointing to the old contents. Symbolic links are resolved when opened;
-- saves made through taglib-pybind on the same file are serialized across processes on the same machine. The binding
-  checks for stale contents after acquiring the lock and immediately before replacing the destination. Other editors
-  can race the final rename if they write without taking the lock;
+- the file keeps its permissions, and its owner and group where the process may set them; also its ACLs and extended
+  attributes on macOS and Linux, and its ACL, attributes and NTFS named streams on Windows. A hard link to the file
+  keeps the old contents; a symbolic link is followed, so the file it points to is the one replaced;
+- `save()` refuses (with `Error`) to write a file that was replaced, moved or changed since it was opened or last
+  saved, for example by another `File` on the same path: open it again to edit it. Saves by taglib-pybind take turns,
+  across processes on the same machine, where the filesystem supports locking; another program that writes the file
+  can still change it between the last check and the rename;
 - on Windows the file is replaced while other programs have it open, as on macOS and Linux, if they let it be deleted
   (most do). Before Windows 10 1709, and on FAT drives, a file another program has open can't be saved.
 
@@ -89,8 +91,8 @@ pip install . && pip install --group test        # or: pip install mutagen
 python -m unittest -v
 ```
 
-The default suite includes the large-tag test, which needs more than 1 GiB of memory. Some tests require a
-particular platform or filesystem capability. Missing ffmpeg encoders are test setup errors.
+The tests need ffmpeg, with the encoders for every format, to make their audio, and fail without it. A few test what
+only some platforms or filesystems have and are skipped elsewhere; one needs more than 1 GiB of memory.
 `.github/workflows/tests.yml` runs the suite on Linux (x86-64 and ARM), macOS and Windows on every push, and builds
 once with the oldest build tools the project declares; the release workflow runs it against every wheel.
 
