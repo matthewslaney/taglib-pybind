@@ -42,7 +42,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 FetchContent_MakeAvailable(taglib)
 
 find_package(pybind11 CONFIG REQUIRED)
-pybind11_add_module(taglib_pybind src/taglib_pybind.cpp)
+pybind11_add_module(taglib_pybind src/taglib_pybind.cpp src/file_io.cpp)
 target_link_libraries(taglib_pybind PRIVATE tag)
 if(MSVC)
   target_compile_options(taglib_pybind PRIVATE /W4)
