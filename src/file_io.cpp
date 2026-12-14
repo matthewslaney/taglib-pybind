@@ -24,6 +24,7 @@
 #include <windows.h>
 #include <aclapi.h>
 #else
+#include <sys/file.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <copyfile.h>
@@ -136,6 +137,29 @@ bool path_identity(const Path &p, Identity &id) {
 }
 
 bool writable(const Path &p) { return _waccess(p.c_str(), 2) == 0; }
+
+int SaveLock::acquire(const Path &, const Identity &expected) {
+  // A named mutex survives closing the original file handle before a legacy Windows rename.
+  auto name = L"Global\\taglib-pybind-save-" + std::to_wstring(expected.dev) + L"-" + std::to_wstring(expected.ino);
+  HANDLE mutex = CreateMutexExW(nullptr, name.c_str(), 0, SYNCHRONIZE | MUTEX_MODIFY_STATE);
+  if(!mutex)
+    return errno_from(GetLastError());
+  DWORD result = WaitForSingleObject(mutex, INFINITE);
+  if(result == WAIT_OBJECT_0 || result == WAIT_ABANDONED) {
+    mutex_ = mutex;
+    return 0;
+  }
+  const int error = result == WAIT_FAILED ? errno_from(GetLastError()) : EIO;
+  CloseHandle(mutex);
+  return error;
+}
+
+SaveLock::~SaveLock() {
+  if(mutex_) {
+    ReleaseMutex(mutex_);
+    CloseHandle(mutex_);
+  }
+}
 
 long long read_at(int fd, void *buf, size_t n, long long off) {
   if(_lseeki64(fd, off, SEEK_SET) < 0)
@@ -357,6 +381,31 @@ bool path_identity(const Path &p, Identity &id) {
 }
 
 bool writable(const Path &p) { return faccessat(AT_FDCWD, p.c_str(), W_OK, AT_EACCESS) == 0; }
+
+int SaveLock::acquire(const Path &path, const Identity &expected) {
+  int fd;
+  // A fresh open gives even processes that inherited the same File distinct locks.
+  // A writable descriptor also supports exclusive flock on NFS.
+  do
+    fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+  while(fd < 0 && errno == EINTR);
+  Descriptor candidate(fd);
+  if(fd < 0)
+    return errno;
+  Identity current;
+  if(!identity(fd, current))
+    return errno;
+  if(!current.same_file(expected) || !current.is_regular())
+    return EBUSY;
+  while(flock(fd, LOCK_EX) != 0) {
+    if(errno != EINTR)
+      return errno;
+  }
+  file_.reset(candidate.release());
+  return 0;
+}
+
+SaveLock::~SaveLock() = default;  // closing the independent descriptor releases flock
 
 long long read_at(int fd, void *buf, size_t n, long long off) {
   size_t done = 0;

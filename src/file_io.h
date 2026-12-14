@@ -52,6 +52,22 @@ private:
   int fd_;
 };
 
+class SaveLock {
+public:
+  SaveLock() = default;
+  ~SaveLock();
+  SaveLock(const SaveLock &) = delete;
+  SaveLock &operator=(const SaveLock &) = delete;
+  int acquire(const Path &path, const Identity &expected);
+
+private:
+#ifdef _WIN32
+  void *mutex_ = nullptr;
+#else
+  Descriptor file_{-1};
+#endif
+};
+
 class TemporaryFile {
 public:
   explicit TemporaryFile(const Path &target);

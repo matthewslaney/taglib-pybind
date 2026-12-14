@@ -421,6 +421,63 @@ class TestSaveSafety(BindingCase):
         self.assertEqual(WAVE(p).tags["TIT2"].text, winners)
         self.assertEqual(temp_files(self.dir), [])
 
+    def test_simultaneous_saves_from_separate_processes_have_one_winner(self):
+        p = self.audio("shared.wav")
+        with p.open("r+b") as audio:
+            audio.truncate(96 << 20)
+        child = textwrap.dedent("""
+            import sys, time
+            from pathlib import Path
+            import taglib_pybind
+
+            path, title, ready, start = sys.argv[1:]
+            with taglib_pybind.File(path) as f:
+                f.id3v2_add("TIT2", b"\\x03" + title.encode())
+                Path(ready).touch()
+                deadline = time.monotonic() + 20
+                while not Path(start).exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("timed out waiting for the save signal")
+                    time.sleep(0.001)
+                try:
+                    f.save()
+                except taglib_pybind.Error as error:
+                    if "replaced after it was opened" not in str(error):
+                        raise
+                    print("stale")
+                else:
+                    print("saved")
+        """)
+        start = self.dir / "start"
+        titles = ("First", "Second")
+        ready = [self.dir / title for title in titles]
+        processes = []
+        try:
+            for title, signal in zip(titles, ready):
+                processes.append(subprocess.Popen(
+                    [sys.executable, "-c", child, str(p), title, str(signal), str(start)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                ))
+            deadline = time.monotonic() + 15
+            while not all(signal.exists() for signal in ready):
+                if time.monotonic() >= deadline or any(proc.poll() is not None for proc in processes):
+                    self.fail("both save processes must open the original file before either can save")
+                time.sleep(0.001)
+            start.touch()
+            results = []
+            for proc in processes:
+                output, errors = proc.communicate(timeout=20)
+                self.assertEqual(proc.returncode, 0, errors)
+                results.append(output.strip())
+        finally:
+            for proc in processes:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.communicate()
+        self.assertCountEqual(results, ["saved", "stale"])
+        self.assertEqual(WAVE(p).tags["TIT2"].text, [titles[results.index("saved")]])
+        self.assertEqual(temp_files(self.dir), [])
+
     @unittest.skipIf(os.name == "nt", "os.replace cannot overwrite an open target on Windows")
     def test_external_replacement_during_copy_survives(self):
         p = self.audio("original.wav")

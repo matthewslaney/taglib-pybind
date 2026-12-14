@@ -20,7 +20,7 @@
 // A save never writes the file in place. The file is copied next to itself, TagLib (or the code here) writes the
 // copy through a stream that checks every read and write, the copy is flushed to disk, and only then is it renamed
 // over the original. A failed write raises OSError and leaves the original as it was. A save also refuses to write a
-// stale file. Saves within this process are serialized by file identity and the destination is checked again at rename.
+// stale file. Saves by this library acquire an OS lock and check the destination again at rename.
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -295,12 +295,6 @@ public:
 private:
   std::unique_lock<std::mutex> lock_;
 };
-
-std::mutex &save_mutex(const sys::Identity &id) {
-  // Handles opened through different spellings of the same path meet at the same lock.
-  static std::array<std::mutex, 64> locks;
-  return locks[(id.dev ^ id.ino ^ (id.ino >> 32)) % locks.size()];
-}
 
 [[noreturn]] void throw_io_error(int err) {
   throw std::system_error(err ? err : EIO, std::generic_category());
@@ -727,14 +721,23 @@ public:
     const int id3v2_version = requested_id3v2_version.value_or(4);
     if(id3v2_version != 3 && id3v2_version != 4)
       throw py::value_error("ID3v2 version 3 or 4");
-    Guard save_lock(save_mutex(state_.identity_));
+    sys::SaveLock save_lock;
     try {
       check_unchanged(state_);
+      if(!sys::writable(real_path_))
+        throw_io_error(EACCES);
+      int error;
+      {
+        py::gil_scoped_release release;
+        error = save_lock.acquire(real_path_, state_.identity_);
+      }
+      // Another saver may have replaced the path while the lock was being acquired.
+      check_unchanged(state_);
+      if(error)
+        throw_io_error(error);
     } catch(const std::system_error &error) {
       raise_os_error(error.code().value());
     }
-    if(!sys::writable(real_path_))
-      raise_os_error(EACCES);
 
     // Check format constraints and prepare the tag before creating the temporary copy.
     auto version = id3v2_version == 3 ? ID3v2::v3 : ID3v2::v4;

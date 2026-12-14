@@ -31,9 +31,9 @@ and `OSError` reports the sync failure.
 - on macOS and Linux the copy preserves mode bits, access ACLs, and extended attributes. On Windows it preserves
   discretionary ACLs, file attributes, and NTFS named streams. Ownership is preserved where the process may set it.
   A replacement leaves hard links pointing to the old contents. Symbolic links are resolved when opened;
-- saves from handles opened on the same file within one Python process are serialized. The binding checks for stale
-  contents when starting a save and again immediately before changing the destination. Independent writers can race
-  the final rename;
+- saves made through taglib-pybind on the same file are serialized across processes on the same machine. The binding
+  checks for stale contents after acquiring the lock and immediately before replacing the destination. Other editors
+  can race the final rename if they write without taking the lock;
 - on Windows the file is replaced while other programs have it open, as on macOS and Linux, if they let it be deleted
   (most do). Before Windows 10 1709, and on FAT drives, a file another program has open can't be saved.
 
