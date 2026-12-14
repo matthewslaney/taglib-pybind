@@ -1418,6 +1418,41 @@ class TestOggAndFlacXiphComments(BindingCase):
 
 
 class TestWav(BindingCase):
+    def test_duplicate_id3_chunks_refuse_save(self):
+        p = self.audio("a.wav")
+        wav = p.read_bytes()
+        body = wav[8:]
+        for chunk_id, title in ((b"ID3 ", b"First"), (b"id3 ", b"Second")):
+            tag = id3v2_tag([id3v2_frame("TIT2", b"\x03" + title)])
+            body += chunk_id + struct.pack("<I", len(tag)) + tag + b"\0" * (len(tag) % 2)
+        before = b"RIFF" + struct.pack("<I", len(body)) + body
+        p.write_bytes(before)
+        with taglib_pybind.File(p) as f:
+            self.assertEqual([frame["text"] for frame in f.id3v2_frames()], [["First"]])
+            f.id3v2_remove([0])
+            self.assertRaisesRegex(taglib_pybind.Error, "multiple ID3v2 chunks", f.save)
+        self.assertEqual(p.read_bytes(), before)
+
+    def test_chunk_crossing_riff_boundary_is_rejected(self):
+        p = self.audio("a.wav")
+        wav = p.read_bytes()
+        p.write_bytes(wav[:4] + struct.pack("<I", len(wav) - 8 - 100) + wav[8:])
+        self.assertRaisesRegex(taglib_pybind.Error, "beyond the declared RIFF size", taglib_pybind.File, p)
+
+    def test_bytes_outside_riff_container_are_not_treated_as_chunks(self):
+        p = self.audio("a.wav")
+        tag = id3v2_tag([id3v2_frame("TIT2", b"\x03Outside")])
+        trailing = b"ID3 " + struct.pack("<I", len(tag)) + tag + b"\0" * (len(tag) % 2)
+        p.write_bytes(p.read_bytes() + trailing)
+        with taglib_pybind.File(p) as f:
+            self.assertFalse(f.has_id3v2)
+            f.id3v2_add("TIT2", b"\x03Inside")
+            f.save()
+        data = p.read_bytes()
+        end = struct.unpack_from("<I", data, 4)[0] + 8
+        self.assertEqual(data[end:], trailing)
+        self.assertEqual(WAVE(p).tags["TIT2"].text, ["Inside"])
+
     def test_header_only_and_audio_less_wav_are_rejected(self):
         p = self.dir / "empty.wav"
         p.write_bytes(b"RIFF" + struct.pack("<I", 4) + b"WAVE")

@@ -539,6 +539,7 @@ public:
     pos_ = 0;
   }
   int error() const { return error_; }
+  void set_read_limit(offset_t limit) { read_limit_ = limit; }
 
   FileName name() const override { return name_.c_str(); }
 
@@ -632,7 +633,8 @@ public:
       fail(errno);
       return 0;
     }
-    return static_cast<offset_t>(id.size);
+    auto size = static_cast<offset_t>(id.size);
+    return read_limit_ < 0 ? size : std::min(size, read_limit_);
   }
 
   void truncate(offset_t length) override {
@@ -670,6 +672,7 @@ private:
   sys::Path name_;
   bool writable_ = false;
   long long pos_ = 0;
+  offset_t read_limit_ = -1;
   int error_ = 0;
 };
 
@@ -1068,6 +1071,8 @@ public:
     auto version = id3v2_version == 3 ? ID3v2::v3 : ID3v2::v4;
     ByteVector new_data;  // a WAV file's ID3v2 tag, a FLAC file's comment block
     if(mpeg_ || wav_) {
+      if(wav_ && riff_layout_.id3_count > 1)
+        throw Error("can't save " + display_ + ": the WAVE file has multiple ID3v2 chunks");
       check_id3v2_frames();
       // read before keep_original_frames() turns typed frames into UnknownFrames, which Tag::title() etc. don't read
       Id3v1Fields v1_fields = mpeg_ && mpeg_->hasID3v1Tag() ? id3v1_fields() : Id3v1Fields{};
@@ -1177,10 +1182,13 @@ private:
         format_ = "MP4";
       } else if(ext_ == ".wav") {
         format_ = "WAVE";
-        if(!RIFF::WAV::File::isSupported(stream_.get()))
-          throw Error("not a valid WAVE file: " + display_);
+        riff_layout_ = scan_riff(*stream_);
+        // The RIFF container may be followed by unrelated bytes. Give TagLib the same extent as the writer.
+        stream_->set_read_limit(8LL + riff_layout_.riff_size);
+        stream_->seek(0);
         wav_ = new RIFF::WAV::File(stream_.get(), true, AudioProperties::Accurate, &factory_);
         file_.reset(wav_);
+        stream_->set_read_limit(-1);
       } else {
         throw Error("not an audio format taglib_pybind reads: " + display_);
       }
@@ -1217,6 +1225,7 @@ private:
     length_ms_ = -1;
     bitrate_ = -1;
     mp4_unsafe_.clear();
+    riff_layout_ = {};
     factory_.originals.clear();
     frames_before_save_.clear();
     replaced_frames_.clear();
@@ -1474,13 +1483,13 @@ private:
   };
   struct RiffLayout {
     unsigned int riff_size = 0;
+    size_t id3_count = 0;
     long long append_at = 12;  // where a new chunk goes: after the last whole chunk
-    bool pad_missing = false;  // the last chunk has an odd size and the file ends without its pad byte
-    bool truncated = false;    // a chunk runs past the end of the file
+    bool pad_missing = false;  // the final subchunk is odd-sized and lacks its pad byte
     std::vector<RiffChunk> chunks;
   };
 
-  static RiffLayout scan_riff(IOStream &s) {
+  RiffLayout scan_riff(IOStream &s) const {
     RiffLayout l;
     s.seek(0);
     ByteVector h = s.readBlock(12);
@@ -1490,35 +1499,44 @@ private:
       throw Error("not a RIFF WAVE file");
     l.riff_size = h.toUInt(4, false);
     long long file_len = s.length();
-    long long end = std::min<long long>(8LL + l.riff_size, file_len);
+    long long end = 8LL + l.riff_size;
+    if(end < 12 || end > file_len)
+      throw Error("the declared RIFF size of the WAVE file does not fit: " + display_);
     long long pos = 12;
     while(pos + 8 <= end) {
+      if(l.chunks.size() >= 50000)  // TagLib 2.3.2's RIFF reader's limit
+        throw Error("too many WAVE chunks: " + display_);
       s.seek(pos);
       ByteVector ch = s.readBlock(8);
       if(ch.size() < 8)
-        break;
+        throw Error("the WAVE chunk header is cut short: " + display_);
       unsigned int size = ch.toUInt(4, false);
-      l.chunks.push_back({ch.mid(0, 4), pos, size});
       long long next = pos + 8 + size;
-      if(next > file_len) {
-        l.truncated = true;
-        break;
-      }
-      if((size & 1) && next == file_len) {
+      if(next > end)
+        throw Error("a WAVE chunk extends beyond the declared RIFF size: " + display_);
+      ByteVector id = ch.mid(0, 4);
+      if(std::any_of(id.begin(), id.end(), [](unsigned char c) { return c < 32 || c > 127; }))
+        throw Error("invalid WAVE chunk name: " + display_);
+      l.chunks.push_back({id, pos, size});
+      if(id == "ID3 " || id == "id3 ")
+        l.id3_count++;
+      if((size & 1) && next == end) {
         l.pad_missing = true;
         pos = next;
         break;
       }
       pos = next + (size & 1);
     }
+    if(pos != end)
+      throw Error("the WAVE chunk header is cut short: " + display_);
     l.append_at = pos;
     return l;
   }
 
   void check_wav_audio() {
-    RiffLayout l = scan_riff(*stream_);
     auto has = [&](const char *id) {
-      return std::any_of(l.chunks.begin(), l.chunks.end(), [&](const RiffChunk &c) { return c.id == id; });
+      return std::any_of(riff_layout_.chunks.begin(), riff_layout_.chunks.end(),
+                         [&](const RiffChunk &c) { return c.id == id; });
     };
     auto *p = wav_->audioProperties();
     if(!has("fmt ") || !has("data") || !p || p->channels() == 0 || p->sampleRate() == 0)
@@ -1527,9 +1545,7 @@ private:
 
   // replace the file's first ID3 chunk with `tag` (removed when empty), or add one at the end
   void write_wav_id3v2(const ByteVector &tag) {
-    RiffLayout l = scan_riff(*stream_);
-    if(l.truncated)
-      throw Error("a chunk of " + display_ + " runs past the end of the file, so another can't be added after it");
+    const auto &l = riff_layout_;
     auto existing = std::find_if(l.chunks.begin(), l.chunks.end(),
                                  [](const RiffChunk &c) { return c.id == "ID3 " || c.id == "id3 "; });
     auto chunk_bytes = [&](const ByteVector &id) {
@@ -1542,7 +1558,7 @@ private:
     if(existing != l.chunks.end()) {
       ByteVector chunk = tag.isEmpty() ? ByteVector() : chunk_bytes(existing->id);
       long long old_len = 8LL + existing->size + (existing->size & 1);
-      old_len = std::min<long long>(old_len, stream_->length() - existing->offset);
+      old_len = std::min<long long>(old_len, l.append_at - existing->offset);
       stream_->insert(chunk, existing->offset, static_cast<size_t>(old_len));
       delta = static_cast<long long>(chunk.size()) - old_len;
     } else if(!tag.isEmpty()) {
@@ -2208,6 +2224,7 @@ private:
   FLAC::File *flac_ = nullptr;
   MP4::File *mp4_ = nullptr;
   RIFF::WAV::File *wav_ = nullptr;
+  RiffLayout riff_layout_;
   Ogg::File *ogg_ = nullptr;
   // Vorbis comments: an Ogg comment packet's prefix, or none for FLAC
   ByteVector comment_prefix_, comment_vendor_, comment_rest_;
